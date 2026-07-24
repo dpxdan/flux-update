@@ -1,1 +1,192 @@
-# flux-update
+# flux-update — Documentação das opções de configuração (config.example.conf)
+
+Descrição
+--------
+Este documento explica detalhadamente todas as opções de configuração definidas no arquivo `config.example.conf` do repositório `flux-update`. O script principal (`flux_upgrade_debian12.sh`) carrega um arquivo de configuração por servidor (passado via `--config=FILE`) para sobrepor valores padrão e ajustar o comportamento do upgrade do FluxSBC de Debian 11 → Debian 12.
+
+Aviso de segurança
+------------------
+- NUNCA comite arquivos `config_<label>.conf` que contenham segredos (senhas, chaves) em repositórios públicos ou com acesso amplo.
+- O arquivo `config.example.conf` serve como template; variáveis sensíveis devem ser passadas via variáveis de ambiente no momento da execução (ex.: `FLUX_DB_PASS`).
+- Antes de qualquer upgrade: crie snapshot da VM e backup da camada FluxSBC; valide checksums.
+
+Como usar o arquivo de config
+-----------------------------
+1. Copie o template:
+   cp config.example.conf config_<label>.conf
+2. Edite `config_<label>.conf` com valores apropriados para o servidor.
+3. Execute o script passando o arquivo:
+   ./flux_upgrade_debian12.sh --config=config_<label>.conf --stage 1
+
+Variáveis extraídas de config.example.conf
+------------------------------------------
+A seguir, cada variável do template com explicação, valor padrão no template e observações.
+
+- SERVER_LABEL
+  - Valor padrão no template: "<label>"
+  - Descrição: Identificador curto do servidor, usado em logs e nomes de arquivo (ex.: gvn, zetanet).
+  - Exemplo: SERVER_LABEL="gvn"
+  - Observação: auxilia identificação nos logs e nos nomes de backups/estados gerados pelo script.
+
+- FLUX_SOURCE_DIR
+  - Valor padrão no template: "/opt/flux"
+  - Descrição: Diretório raiz da instalação FluxSBC (a árvore de código/artefatos).
+  - Exemplo: FLUX_SOURCE_DIR="/opt/flux"
+  - Observação: se o script migrar o repositório Git, ele usa esse caminho para mover a árvore legada e clonar a nova.
+
+- DB_NAME
+  - Valor padrão no template: "flux"
+  - Descrição: Nome do banco de dados da aplicação FluxSBC.
+  - Exemplo: DB_NAME="flux"
+  - Observação: usado pelas rotinas de migration para conectar e aplicar scripts SQL.
+
+- FLUX_DB_USER
+  - Valor padrão no template: ""
+  - Descrição: Usuário do banco (normalmente `fluxuser`). Se vazio, o script usa um default interno ("fluxuser").
+  - Exemplo: FLUX_DB_USER="fluxuser"
+  - Observação: o script também pode extrair credenciais de `/var/lib/flux/flux-config.conf` se não fornecidas.
+
+- FLUX_DB_PASS
+  - Valor padrão no template: ""
+  - Descrição: Senha do banco de dados. O template explicitamente instrui a NÃO preencher esse campo no arquivo.
+  - Uso correto: passar no ambiente no momento da execução:
+    FLUX_DB_PASS='minha_senha' ./flux_upgrade_debian12.sh --config=config_<label>.conf --stage 3
+  - Observação: por segurança NUNCA gravar essa senha em um arquivo versionado.
+
+- TARGET_CODENAME
+  - Valor padrão no template: "bookworm"
+  - Descrição: Codename Debian de destino do upgrade.
+  - Exemplo: TARGET_CODENAME="bookworm"
+  - Observação: normalmente manter como "bookworm" para migrar Bullseye → Bookworm; altere apenas se planejar outra suite.
+
+- NGINX_URL
+  - Valor padrão no template: "<fqdn.exemplo.com.br>"
+  - Descrição: FQDN do servidor usado para configurações de nginx/certbot e validação HTTP/HTTPS.
+  - Exemplo: NGINX_URL="sbc.exemplo.com.br"
+  - Observação: usado durante checks e smoke tests (ex.: curl -k https://$NGINX_URL/).
+
+- PHP_VER
+  - Valor padrão no template: "7.3"
+  - Descrição: Versão do PHP que deve ser preservada (requisito do CodeIgniter 2).
+  - Exemplo: PHP_VER="7.3"
+  - Observação: alterar somente se tiver plena compatibilidade da aplicação; o script instala pacotes específicos (php7.3-*) via repo ondrej/sury.
+
+- GIT_URL_NEW
+  - Valor padrão no template: "https://github.com/Amax-Software/sbc"
+  - Descrição: URL do novo repositório Git (alvo da migração).
+  - Exemplo: GIT_URL_NEW="https://github.com/Amax-Software/sbc"
+  - Observação: se o repositório atual já tiver essa origem, o script apenas fará pull; caso contrário, fará clone novo preservando a árvore antiga.
+
+- GIT_URL_OLD
+  - Valor padrão no template: "https://github.com/Flux-Tecnologia/sbc-fluxv6"
+  - Descrição: URL do repositório antigo (valor informativo/comparação).
+  - Exemplo: GIT_URL_OLD="https://github.com/Flux-Tecnologia/sbc-fluxv6"
+  - Observação: usado apenas para referência ao decidir se a migração precisa ser por clone novo.
+
+- GIT_BRANCH
+  - Valor padrão no template: "master"
+  - Descrição: Branch a ser checada/atualizada no repositório (usado em pull/checkout após clone).
+  - Exemplo: GIT_BRANCH="master" ou "main"
+  - Observação: ajuste conforme convenções do novo repositório.
+
+- BACKUP_ROOT
+  - Valor padrão no template: "/var/backups/flux"
+  - Descrição: Diretório raiz onde ficam os backups pré-upgrade (gerados por flux_backup_pre_upgrade.sh).
+  - Exemplo: BACKUP_ROOT="/var/backups/flux"
+  - Observação: o script usa `--backup-dir` para especificar o backup a restaurar em rollback; BACKUP_ROOT é uma raiz padrão.
+
+- INSTALL_LIBSSL11
+  - Valor padrão no template: "true"
+  - Descrição: Controla se o script tenta instalar `libssl1.1` para compatibilidade com ionCube/PHP 7.3.
+  - Valores: "true" | "false"
+  - Observação: instalar libssl1.1 é necessário em ambientes que dependem de bibliotecas ligadas a OpenSSL 1.1 (ionCube legacy).
+
+- LIBSSL11_VERSION
+  - Valor padrão no template: "1.1.1w-0+deb11u1"
+  - Descrição: Versão alvo do pacote `libssl1.1` a baixar (usado para construir a URL no pool Debian/archive).
+  - Exemplo: LIBSSL11_VERSION="1.1.1w-0+deb11u1"
+  - Observação: ajuste se a versão desejada difere; o script tenta baixar do deb.debian.org e fallback ao archive.debian.org.
+
+- INSTALL_JAVA11
+  - Valor padrão no template: "true"
+  - Descrição: Controla se o script instala Java 11 (Temurin/Adoptium) como compatibilidade de runtime.
+  - Valores: "true" | "false"
+  - Observação: o script adiciona o repo Adoptium e instala `temurin-11-jdk` quando habilitado.
+
+- CUSTOM_MODULES
+  - Valor padrão no template: (comentado) array de exemplo
+  - Descrição: Lista de módulos nativos (.so) a serem recompilados após o upgrade. Cada entrada no formato "nome|git_url".
+  - Exemplo:
+    CUSTOM_MODULES=(
+        "mod_bcg729|https://github.com/xadhoom/mod_bcg729.git"
+    )
+  - Observação: o script clona cada URL em `/tmp/flux_modbuild_*` e executa `make && make install`. Ajuste conforme necessidade de build.
+
+Observações adicionais e variáveis relacionadas no script
+-------------------------------------------------------
+Além das variáveis do template, o script suporta/usa outras variáveis (com valores padrão definidos internamente). Algumas relevantes que podem ser sobrescritas por ambiente ou arquivo de config:
+- FLUXDIR (default /var/lib/flux) — runtime/data do Flux.
+- FS_DIR (default /usr/share/freeswitch) — diretório FreeSWITCH.
+- FS_MOD_DIR (default /usr/lib/freeswitch/mod) — onde os .so do FreeSWITCH residem.
+- WWWDIR (default /var/www/html) — webroot.
+- DB_HOST (default localhost) — host do MySQL. (No template, DB_HOST não está listado; pode ser passado por ambiente.)
+- PHP_API — string do diretório de extensões (usada para ionCube path); normalmente definida no script conforme PHP_VER.
+- DEBIAN_MIRROR, SECURITY_MIRROR, DEBIAN_COMPONENTS — controle de repositórios APT.
+- ENABLE_DEB_SRC, REWRITE_SOURCES_LIST — controle da reescrita de /etc/apt/sources.list.
+
+Exemplo de config_<label>.conf
+------------------------------
+Exemplo mínimo (NUNCA colocar senhas neste arquivo):
+```bash
+# config_gvn.conf
+SERVER_LABEL="gvn"
+FLUX_SOURCE_DIR="/opt/flux"
+DB_NAME="flux"
+FLUX_DB_USER="fluxuser"
+# FLUX_DB_PASS deixado vazio: passar via ambiente no estagio 3
+TARGET_CODENAME="bookworm"
+NGINX_URL="sbc.exemplo.com.br"
+PHP_VER="7.3"
+GIT_URL_NEW="https://github.com/Amax-Software/sbc"
+GIT_URL_OLD="https://github.com/Flux-Tecnologia/sbc-fluxv6"
+GIT_BRANCH="master"
+BACKUP_ROOT="/var/backups/flux"
+INSTALL_LIBSSL11="true"
+LIBSSL11_VERSION="1.1.1w-0+deb11u1"
+INSTALL_JAVA11="true"
+CUSTOM_MODULES=(
+    "mod_bcg729|https://github.com/xadhoom/mod_bcg729.git"
+)
+```
+
+Execução segura (exemplo com senha do DB via variável de ambiente)
+------------------------------------------------------------------
+```bash
+# Dry-run do estagio 1
+sudo ./flux_upgrade_debian12.sh --config=config_gvn.conf --dry-run --stage 1
+
+# Execução real do estagio 3 com senha fornecida via ambiente (não gravar em arquivo)
+export FLUX_DB_PASS='SENHA_AQUI'
+sudo ./flux_upgrade_debian12.sh --config=config_gvn.conf --stage 3
+```
+
+Checklist de validação das opções de config
+-------------------------------------------
+- SERVER_LABEL: legível, curto e único.
+- FLUX_SOURCE_DIR: caminho existente ou plano para migração/clone.
+- DB_NAME / FLUX_DB_USER: correspondem ao banco real; FLUX_DB_PASS não deve estar no arquivo.
+- TARGET_CODENAME: confirmar que é a suite alvo desejada.
+- NGINX_URL: domínio válido e resolvível no host.
+- PHP_VER: confirmar compatibilidade do aplicativo antes de alterar.
+- GIT_URL_NEW / GIT_BRANCH: confirmar permissões de acesso (SSH/HTTPS) e branch.
+- CUSTOM_MODULES: URLs Git válidas e scripts de build compatíveis com a versão de headers do FreeSWITCH.
+
+O que eu fiz e próximos passos
+-----------------------------
+- Extraí todas as variáveis definidas em `config.example.conf` e escrevi documentação detalhada para cada uma, incluindo exemplos e recomendações de segurança.
+- Posso:
+  - Inserir este README.md no repositório (branch `master` ou outro branch que você indicar).
+  - Gerar um `config.example.conf` mais completo demonstrando todos os campos comentados (se desejar).
+  - Validar outras variáveis usadas apenas no script e incluí-las no README se quiser cobertura total.
+
+Diga se deseja que eu grave este README.md diretamente no repositório (especifique branch) ou se prefere ajustes antes de gravar.
