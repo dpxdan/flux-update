@@ -1,0 +1,1251 @@
+#!/bin/bash
+###############################################################################
+# FluxSBC - Upgrade Debian 11 (Bullseye) -> Debian 12 (Bookworm)
+#
+# Automatiza o runbook de upgrade preservando PHP 7.3 (CodeIgniter 2),
+# recompilando modulos .so customizados e reconfigurando ODBC/Lua/Git.
+#
+# Recursos:
+#   --config=FILE   Carrega variaveis por servidor (ex: config/gvn.conf).
+#   --dry-run       Mostra o plano sem executar nada que altere o sistema.
+#   --rollback      Restaura a camada FluxSBC (app/config/DB) de um backup.
+#   --stage N       Executa um estagio (1, 2 ou 3). Ver sequencia abaixo.
+#   --phase NOME    Executa uma unica fase (check|prepare|sources|upgrade|
+#                   legacy|php|odbc|modules|finalize|smoke).
+#   --backup-dir D  Diretorio de backup (para rollback e validacao).
+#   --yes           Nao interativo (assume "yes" nas confirmacoes).
+#   --skip-migrations  Nao roda migrations de banco na finalizacao.
+#   --force         Ignora o registro de estagios ja concluidos.
+#
+# Sequencia recomendada (2 reboots):
+#   1) ./flux_upgrade_debian12.sh --stage 1   # prepara Bullseye  -> REBOOT
+#   2) ./flux_upgrade_debian12.sh --stage 2   # migra + upgrade    -> REBOOT
+#   3) ./flux_upgrade_debian12.sh --stage 3   # legacy/PHP/ODBC/modulos/Git/smoke
+#
+# Estagio 3 (ordem): legacy -> php -> odbc -> modules -> finalize -> smoke.
+# legacy = libssl1.1 (compat ionCube 7.3) + OpenSSL legacy provider + Java 11.
+# finalize = migracao Git por CLONE novo (historias independentes), preservando
+# a arvore antiga em ${FLUX_SOURCE_DIR}_legado_<timestamp> (nao deleta).
+#
+# Portabilidade: codename de origem e arquitetura sao detectados em runtime.
+# As fases especificas do FluxSBC sao ignoradas (com aviso) quando o
+# componente correspondente nao existe no host.
+#
+# Pre-requisitos: root, snapshot da VM feito, backup validado
+# (flux_backup_pre_upgrade.sh). NAO substitui o snapshot da VM.
+###############################################################################
+
+set -uo pipefail
+
+# Pre-carrega config por servidor (--config=FILE) ANTES dos defaults,
+# para que os valores do arquivo tenham precedencia sobre os padroes.
+for __a in "$@"; do
+    case "$__a" in
+        --config=*)
+            __cfg="${__a#*=}"
+            [ -f "$__cfg" ] || { echo "ERRO: config inexistente: $__cfg" >&2; exit 1; }
+            # shellcheck disable=SC1090
+            . "$__cfg"
+            ;;
+    esac
+done
+
+#################################
+##########  variaveis ###########
+#################################
+
+# Ambiente (override via env, config ou flags)
+FLUX_SOURCE_DIR="${FLUX_SOURCE_DIR:-/opt/flux}"
+FLUXDIR="${FLUXDIR:-/var/lib/flux}"
+FS_DIR="${FS_DIR:-/usr/share/freeswitch}"
+FS_MOD_DIR="${FS_MOD_DIR:-/usr/lib/freeswitch/mod}"
+WWWDIR="${WWWDIR:-/var/www/html}"
+DB_NAME="${DB_NAME:-flux}"
+DB_USER="${FLUX_DB_USER:-}"
+DB_PASS="${FLUX_DB_PASS:-}"
+DB_HOST="${FLUX_DB_HOST:-localhost}"
+NGINX_URL="${NGINX_URL:-localhost}"
+
+# Alvo do upgrade
+TARGET_CODENAME="${TARGET_CODENAME:-bookworm}"
+
+# Reescrita do /etc/apt/sources.list (evita heranca de mirrors invalidos,
+# como archive.debian.org apontando para uma suite ainda suportada).
+# DEBIAN_MIRROR vazio = detectar do sources.list atual; fallback deb.debian.org.
+DEBIAN_MIRROR="${DEBIAN_MIRROR:-}"
+SECURITY_MIRROR="${SECURITY_MIRROR:-http://security.debian.org/debian-security}"
+DEBIAN_COMPONENTS="${DEBIAN_COMPONENTS:-main contrib non-free non-free-firmware}"
+ENABLE_DEB_SRC="${ENABLE_DEB_SRC:-auto}"   # auto|true|false
+REWRITE_SOURCES_LIST="${REWRITE_SOURCES_LIST:-true}"
+
+# PHP alvo (requisito CodeIgniter 2)
+PHP_VER="${PHP_VER:-7.3}"
+PHP_API="${PHP_API:-20180731}"   # extension dir do PHP 7.3
+IONCUBE_SO="/usr/lib/php/${PHP_API}/ioncube_loader_lin_${PHP_VER}.so"
+
+# Git
+GIT_REMOTE="${GIT_REMOTE:-origin}"
+# Direcao conforme especificacao: sbc-fluxv6 (atual) -> Amax-Software/sbc (novo)
+GIT_URL_OLD="${GIT_URL_OLD:-https://github.com/Flux-Tecnologia/sbc-fluxv6}"
+GIT_URL_NEW="${GIT_URL_NEW:-https://github.com/Amax-Software/sbc}"
+GIT_BRANCH="${GIT_BRANCH:-master}"
+
+# Modulos .so customizados: "nome|git_url" (pode ser definido no --config)
+if [ -z "${CUSTOM_MODULES+x}" ]; then
+    CUSTOM_MODULES=(
+        "mod_bcg729|https://github.com/xadhoom/mod_bcg729.git"
+    )
+fi
+
+# Fase legacy (Debian 12)
+INSTALL_LIBSSL11="${INSTALL_LIBSSL11:-true}"
+LIBSSL11_VERSION="${LIBSSL11_VERSION:-1.1.1w-0+deb11u1}"
+INSTALL_JAVA11="${INSTALL_JAVA11:-true}"
+
+# Rotulo do servidor (para logs/config)
+SERVER_LABEL="${SERVER_LABEL:-$(hostname -s 2>/dev/null || hostname)}"
+
+# Backup / estado
+BACKUP_ROOT="${BACKUP_ROOT:-/var/backups/flux}"
+BACKUP_DIR="${BACKUP_DIR:-}"
+STATE_FILE="${STATE_FILE:-${FLUXDIR}/.upgrade_state}"
+LOG_DIR="${LOG_DIR:-/var/log/flux}"
+TIMESTAMP="$(date '+%Y%m%d_%H%M%S')"
+LOG_FILE="${LOG_DIR}/flux_upgrade_${TIMESTAMP}.log"
+
+# Runtime dinamico
+ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
+MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || echo "${ARCH}-linux-gnu")"
+ODBC_DRIVER_DIR="/usr/lib/${MULTIARCH}/odbc"
+CURRENT_CODENAME=""
+
+# Saida dos comandos no terminal alem do log (mantem prompts visiveis)
+SHOW_OUTPUT="${SHOW_OUTPUT:-true}"
+
+# Flags
+DRY_RUN="false"
+ASSUME_YES="false"
+DO_ROLLBACK="false"
+SKIP_MIGRATIONS="false"
+FORCE="false"
+STAGE=""
+SINGLE_PHASE=""
+
+TMP_MYCNF=""
+
+#################################
+####  funcoes utilitarias  ######
+#################################
+
+log()   { echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" | tee -a "$LOG_FILE"; }
+warn()  { echo "$(date '+%Y-%m-%d %H:%M:%S') - AVISO: $1" | tee -a "$LOG_FILE" >&2; }
+err()   { echo "$(date '+%Y-%m-%d %H:%M:%S') - ERRO: $1" | tee -a "$LOG_FILE" >&2; }
+die()   { err "$1"; exit "${2:-1}"; }
+is_dry() { [ "$DRY_RUN" = "true" ]; }
+
+# Imprime apenas o bloco de cabecalho (para no primeiro 'set -'), sem
+# vazar os comentarios internos das funcoes.
+usage() {
+    awk '
+        NR==1 && /^#!/ {next}
+        /^set -/ {exit}
+        /^#/ {line=$0; sub(/^#[[:space:]]?/,"",line);
+              if (line !~ /^#+$/) print line; next}
+        {next}
+    ' "$0"
+    exit "${1:-0}"
+}
+
+# Executa um comando (argv). Em dry-run apenas exibe.
+# Com SHOW_OUTPUT=true a saida vai para o terminal E para o log, de modo que
+# prompts interativos (ex: gpg "Overwrite? (y/N)") fiquem visiveis ao operador.
+run() {
+    if is_dry; then
+        printf '[DRY-RUN] %s\n' "$*" | tee -a "$LOG_FILE"
+        return 0
+    fi
+    printf 'EXEC: %s\n' "$*" | tee -a "$LOG_FILE"
+    if [ "$SHOW_OUTPUT" = "true" ]; then
+        "$@" 2>&1 | tee -a "$LOG_FILE"
+        return "${PIPESTATUS[0]}"
+    fi
+    "$@" >>"$LOG_FILE" 2>&1
+}
+
+# Executa uma linha de shell (para pipes/redirecionamentos). Em dry-run exibe.
+run_sh() {
+    if is_dry; then
+        printf '[DRY-RUN] sh: %s\n' "$1" | tee -a "$LOG_FILE"
+        return 0
+    fi
+    printf 'EXEC sh: %s\n' "$1" | tee -a "$LOG_FILE"
+    if [ "$SHOW_OUTPUT" = "true" ]; then
+        bash -c "$1" 2>&1 | tee -a "$LOG_FILE"
+        return "${PIPESTATUS[0]}"
+    fi
+    bash -c "$1" >>"$LOG_FILE" 2>&1
+}
+
+confirm() {
+    local prompt="$1"
+    [ "$ASSUME_YES" = "true" ] && return 0
+    if is_dry; then log "[DRY-RUN] (auto-sim) $prompt"; return 0; fi
+    local ans
+    read -r -p "$prompt [yes/NO]: " ans
+    [ "$ans" = "yes" ] || [ "$ans" = "YES" ]
+}
+
+need_cmd() { command -v "$1" >/dev/null 2>&1 || die "comando obrigatorio ausente: $1" 2; }
+
+state_done()  { grep -qx "$1" "$STATE_FILE" 2>/dev/null; }
+state_mark()  { is_dry && return 0; mkdir -p "$(dirname "$STATE_FILE")"; echo "$1" >> "$STATE_FILE"; }
+
+cleanup() { [ -n "$TMP_MYCNF" ] && [ -f "$TMP_MYCNF" ] && rm -f "$TMP_MYCNF"; }
+trap cleanup EXIT INT TERM
+
+detect_os() {
+    [ -r /etc/os-release ] || die "/etc/os-release ausente."
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    CURRENT_CODENAME="${VERSION_CODENAME:-}"
+    [ -n "$CURRENT_CODENAME" ] || CURRENT_CODENAME="$(awk -F/ 'NR==1{print $1}' /etc/debian_version 2>/dev/null)"
+    log "SO atual: ${PRETTY_NAME:-desconhecido} (codename=${CURRENT_CODENAME}, arch=${ARCH})"
+}
+
+resolve_db_credentials() {
+    [ -z "$DB_USER" ] && DB_USER="fluxuser"
+    if [ -z "$DB_PASS" ] && [ -f "${FLUXDIR}/flux-config.conf" ]; then
+        DB_PASS="$(grep -E '^[[:space:]]*dbpass[[:space:]]*=' "${FLUXDIR}/flux-config.conf" \
+            | head -1 | cut -d'=' -f2- | tr -d ' "')"
+    fi
+}
+
+mysql_cnf() {
+    TMP_MYCNF="$(mktemp)"; chmod 600 "$TMP_MYCNF"
+    cat > "$TMP_MYCNF" <<EOF
+[client]
+user=${DB_USER}
+password=${DB_PASS}
+host=${DB_HOST}
+EOF
+    echo "$TMP_MYCNF"
+}
+
+apt_opts=(-o "Dpkg::Options::=--force-confold" -o "Dpkg::Options::=--force-confdef")
+
+#################################
+####  sources.list base  ########
+#################################
+
+# Detecta o mirror Debian em uso, ignorando hosts que nao servem suites
+# suportadas (archive.debian.org) e o host de seguranca.
+detect_debian_mirror() {
+    local m=""
+    if [ -r /etc/apt/sources.list ]; then
+        m=$(awk '$1=="deb" && $2 ~ /^https?:\/\// {
+                     if ($2 ~ /security\.debian\.org/) next
+                     if ($2 ~ /archive\.debian\.org/) next
+                     print $2; exit
+                 }' /etc/apt/sources.list)
+    fi
+    case "$m" in
+        ''|*archive.debian.org*|*security.debian.org*) m="http://deb.debian.org/debian" ;;
+    esac
+    printf '%s' "$m"
+}
+
+# Reescreve /etc/apt/sources.list por completo, de forma deterministica.
+# Preserva o mirror local e quaisquer linhas de terceiros encontradas.
+# NAO toca em /etc/apt/sources.list.d/ (tratado por fix_third_party_repos
+# e pelo ajuste de codename das listas restantes).
+rewrite_debian_sources() {
+    local codename="$1"
+    local sl="/etc/apt/sources.list"
+    local mirror src_enabled extras
+
+    if [ -z "$codename" ]; then
+        err "rewrite_debian_sources: codename indeterminado; sources.list NAO alterado."
+        return 1
+    fi
+
+    mirror="${DEBIAN_MIRROR:-$(detect_debian_mirror)}"
+
+    # deb-src: preserva o comportamento atual quando ENABLE_DEB_SRC=auto
+    case "$ENABLE_DEB_SRC" in
+        true)  src_enabled="true" ;;
+        false) src_enabled="false" ;;
+        *)     if grep -qE '^[[:space:]]*deb-src[[:space:]]' "$sl" 2>/dev/null; then
+                   src_enabled="true"; else src_enabled="false"; fi ;;
+    esac
+
+    # Linhas de terceiros dentro do sources.list (nao sao mirror Debian nem
+    # security): preservadas para nao remover repositorio em uso sem aviso.
+    extras=""
+    if [ -r "$sl" ]; then
+        extras=$(awk '($1=="deb"||$1=="deb-src") && $2 ~ /^https?:\/\// {
+                          if ($2 ~ /debian\.org/)      next
+                          if ($2 ~ /\/debian(\/|$)/)    next
+                          if ($2 ~ /ubuntu\.com/)      next
+                          print
+                      }' "$sl")
+    fi
+
+    log "Reescrevendo ${sl} | mirror=${mirror} | suite=${codename} | deb-src=${src_enabled}"
+    if is_dry; then
+        log "[DRY-RUN] gravar ${sl} com ${codename}, ${codename}-updates e ${codename}-security"
+        [ -n "$extras" ] && log "[DRY-RUN] preservar $(printf '%s' "$extras" | wc -l) linha(s) de terceiros"
+        return 0
+    fi
+
+    cp -a "$sl" "${sl}.bak_${TIMESTAMP}" 2>/dev/null || true
+
+    {
+        echo "# Gerado por flux_upgrade_debian12.sh em $(date '+%Y-%m-%d %H:%M:%S')"
+        echo "# Backup do arquivo anterior: ${sl}.bak_${TIMESTAMP}"
+        echo
+        echo "deb ${mirror} ${codename} ${DEBIAN_COMPONENTS}"
+        echo "deb ${mirror} ${codename}-updates ${DEBIAN_COMPONENTS}"
+        echo "deb ${SECURITY_MIRROR} ${codename}-security ${DEBIAN_COMPONENTS}"
+        if [ "$src_enabled" = "true" ]; then
+            echo
+            echo "deb-src ${mirror} ${codename} ${DEBIAN_COMPONENTS}"
+            echo "deb-src ${mirror} ${codename}-updates ${DEBIAN_COMPONENTS}"
+            echo "deb-src ${SECURITY_MIRROR} ${codename}-security ${DEBIAN_COMPONENTS}"
+        fi
+        if [ -n "$extras" ]; then
+            echo
+            echo "# Linhas de terceiros preservadas do arquivo anterior:"
+            printf '%s\n' "$extras"
+        fi
+    } > "$sl"
+    chmod 0644 "$sl"
+
+    log "sources.list reescrito. Conteudo:"
+    run_sh "grep -vE '^[[:space:]]*(#|$)' '$sl' || true"
+    [ -n "$extras" ] && warn "Linhas de terceiros preservadas no sources.list; revise se ainda sao validas."
+    return 0
+}
+
+# apt-get update com diagnostico: em caso de falha, mostra as linhas Err/W
+# para identificar qual repositorio quebrou.
+apt_update_checked() {
+    if is_dry; then log "[DRY-RUN] apt-get update"; return 0; fi
+    log "EXEC: apt-get update"
+    local out rc
+    out="$(apt-get update 2>&1)"; rc=$?
+    printf '%s\n' "$out" >> "$LOG_FILE"
+    if [ "$rc" -ne 0 ]; then
+        err "apt-get update falhou (rc=${rc}). Repositorios com problema:"
+        printf '%s\n' "$out" | grep -E '^(Err|E:|W:)' | tee -a "$LOG_FILE" >&2
+        err "Corrija o repositorio acima e repita a fase (use --force)."
+        return "$rc"
+    fi
+    printf '%s\n' "$out" | grep -E '^(W:)' | tee -a "$LOG_FILE" >&2 || true
+    log "apt-get update OK."
+    return 0
+}
+
+#################################
+####  repos de terceiros  #######
+#################################
+
+# Corrige EXPKEYSIG/NO_PUBKEY nos repos sury (PHP) e MySQL:
+#   - baixa os keyrings atuais (sury rotacionou a chave; a chave MySQL
+#     importada via apt-key expirou);
+#   - grava em /usr/share/keyrings (signed-by) e /etc/apt/trusted.gpg.d
+#     (fallback caso o mysql-apt-config regenere o .list sem signed-by);
+#   - reescreve os .list com signed-by para o codename informado,
+#     recriando-os caso tenham sido removidos manualmente.
+# Nao remove pacotes nem altera pinning. Idempotente.
+fix_third_party_repos() {
+    local codename="$1"
+    local kr_sury="/usr/share/keyrings/deb.sury.org-php.gpg"
+    # NAO usar /usr/share/keyrings/mysql-apt-config.gpg: esse caminho pertence
+    # ao pacote mysql-apt-config, cujo postinst roda "gpg --dearmor --output"
+    # nele e trava pedindo confirmacao de sobrescrita quando o arquivo existe.
+    local kr_mysql="/usr/share/keyrings/mysql-flux.gpg"
+    local kr_pkg="/usr/share/keyrings/mysql-apt-config.gpg"
+    local list_sury="/etc/apt/sources.list.d/php7.3.list"
+    local list_mysql="/etc/apt/sources.list.d/mysql.list"
+    local f k ok
+
+    # Guarda critica: codename vazio geraria suites invalidas nos .list
+    # ("deb <url>  main"), quebrando o apt update.
+    if [ -z "$codename" ]; then
+        detect_os
+        codename="${CURRENT_CODENAME:-}"
+    fi
+    if [ -z "$codename" ]; then
+        err "fix_third_party_repos: codename indeterminado; repos NAO alterados."
+        return 1
+    fi
+
+    log "Atualizando chaves e listas dos repos sury/MySQL para '${codename}'..."
+    if is_dry; then
+        log "[DRY-RUN] baixar keyrings sury/MySQL e reescrever ${list_sury} e ${list_mysql} com signed-by"
+        return 0
+    fi
+
+    # --- sury (ondrej/php) ---
+    if wget -q https://packages.sury.org/php/apt.gpg -O "${kr_sury}.tmp" 2>>"$LOG_FILE"; then
+        mv "${kr_sury}.tmp" "$kr_sury"
+        chmod 0644 "$kr_sury"
+        cp -f "$kr_sury" /etc/apt/trusted.gpg.d/php.gpg
+        # Remove entradas sury duplicadas em outros arquivos
+        while IFS= read -r -d '' f; do
+            [ "$f" = "$list_sury" ] || sed -i '\#packages\.sury\.org/php#d' "$f"
+        done < <(grep -rlZ 'packages.sury.org/php' /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null)
+        echo "deb [signed-by=${kr_sury}] https://packages.sury.org/php/ ${codename} main" > "$list_sury"
+        log "Repo sury reescrito: ${list_sury} (${codename})"
+    else
+        rm -f "${kr_sury}.tmp"
+        warn "Falha ao baixar keyring do sury; repo PHP pode continuar com EXPKEYSIG."
+    fi
+
+    # --- MySQL (repo.mysql.com) ---
+    # Se o keyring do pacote existir mas NAO pertencer a nenhum pacote dpkg,
+    # foi criado por execucao anterior deste script: remover evita o prompt
+    # interativo do postinst do mysql-apt-config.
+    if [ -e "$kr_pkg" ] && ! dpkg -S "$kr_pkg" >/dev/null 2>&1; then
+        rm -f "$kr_pkg"
+        log "Removido keyring orfao ${kr_pkg} (evita prompt do mysql-apt-config)."
+    fi
+
+    ok="false"
+    for k in RPM-GPG-KEY-mysql-2025 RPM-GPG-KEY-mysql-2023; do
+        if wget -qO- "https://repo.mysql.com/${k}" 2>>"$LOG_FILE" \
+                | gpg --dearmor > "${kr_mysql}.tmp" 2>>"$LOG_FILE" \
+                && [ -s "${kr_mysql}.tmp" ]; then
+            mv "${kr_mysql}.tmp" "$kr_mysql"
+            chmod 0644 "$kr_mysql"
+            cp -f "$kr_mysql" /etc/apt/trusted.gpg.d/mysql-flux.gpg
+            ok="true"
+            log "Keyring MySQL atualizado a partir de ${k}."
+            break
+        fi
+    done
+    rm -f "${kr_mysql}.tmp"
+    if [ "$ok" = "true" ]; then
+        while IFS= read -r -d '' f; do
+            [ "$f" = "$list_mysql" ] || sed -i '\#repo\.mysql\.com#d' "$f"
+        done < <(grep -rlZ 'repo.mysql.com' /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null)
+        cat > "$list_mysql" <<EOF
+### Reescrito pelo flux_upgrade_debian12.sh (chaves/signed-by atualizados)
+# Regeneravel via 'dpkg-reconfigure mysql-apt-config'; fallback de chave em
+# /etc/apt/trusted.gpg.d/mysql-flux.gpg cobre listas sem signed-by.
+deb [signed-by=${kr_mysql}] http://repo.mysql.com/apt/debian/ ${codename} mysql-apt-config
+deb [signed-by=${kr_mysql}] http://repo.mysql.com/apt/debian/ ${codename} mysql-8.0
+deb [signed-by=${kr_mysql}] http://repo.mysql.com/apt/debian/ ${codename} mysql-tools
+EOF
+        log "Repo MySQL reescrito: ${list_mysql} (${codename})"
+    else
+        warn "Falha ao baixar chave do MySQL; repo pode continuar com EXPKEYSIG/NO_PUBKEY."
+    fi
+}
+
+#################################
+####  FASE: verificacao  ########
+#################################
+phase_check() {
+    log "=== FASE check: pre-requisitos ==="
+    [ "$(id -u)" -eq 0 ] || die "execute como root."
+    need_cmd apt-get; need_cmd dpkg; need_cmd tar; need_cmd gzip
+
+    detect_os
+
+    if [ "$CURRENT_CODENAME" = "$TARGET_CODENAME" ]; then
+        warn "SO ja esta em ${TARGET_CODENAME}. As fases de OS serao no-op."
+    fi
+
+    # Snapshot e backup: confirmacao explicita (bloqueante)
+    confirm "Snapshot da VM foi criado e validado?" \
+        || die "Crie o snapshot antes de prosseguir." 5
+
+    if [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ]; then
+        log "Backup informado: $BACKUP_DIR"
+        if [ -f "${BACKUP_DIR}/SHA256SUMS" ]; then
+            run_sh "cd '$BACKUP_DIR' && sha256sum -c SHA256SUMS" \
+                && log "Checksums do backup: OK" \
+                || warn "Falha na verificacao de checksums do backup."
+        fi
+    else
+        confirm "Backup local (flux_backup_pre_upgrade.sh) foi executado e validado?" \
+            || die "Rode o backup antes de prosseguir." 5
+    fi
+
+    # Git limpo?
+    if [ -d "${FLUX_SOURCE_DIR}/.git" ]; then
+        local dirty
+        dirty="$(git -C "$FLUX_SOURCE_DIR" status --porcelain 2>/dev/null | wc -l)"
+        [ "$dirty" -eq 0 ] || warn "Ha ${dirty} alteracoes locais nao commitadas em ${FLUX_SOURCE_DIR}."
+    fi
+    log "Pre-requisitos verificados."
+}
+
+#################################
+####  FASE: preparar Bullseye ###
+#################################
+phase_prepare() {
+    # detect_os aqui torna a fase segura quando executada isoladamente
+    # (--phase prepare), evitando codename vazio em fix_third_party_repos.
+    [ -n "$CURRENT_CODENAME" ] || detect_os
+    log "=== FASE prepare: atualizar ${CURRENT_CODENAME} por completo ==="
+    if [ "$CURRENT_CODENAME" = "$TARGET_CODENAME" ]; then
+        log "Ja em ${TARGET_CODENAME}; pulando prepare."; return 0
+    fi
+    export DEBIAN_FRONTEND=noninteractive
+    fix_third_party_repos "$CURRENT_CODENAME"
+    apt_update_checked || return 1
+    run apt-get -y upgrade "${apt_opts[@]}"
+    run apt-get -y full-upgrade "${apt_opts[@]}"
+    run apt-get -y --purge autoremove
+    run apt-get -y autoclean
+    # Sinaliza pacotes quebrados/held
+    run_sh "dpkg --audit || true"
+    run_sh "apt-mark showhold || true"
+    log "Sistema ${CURRENT_CODENAME} atualizado. REBOOT recomendado antes do estagio 2."
+}
+
+#################################
+####  FASE: migrar sources  #####
+#################################
+phase_sources() {
+    log "=== FASE sources: migrar APT ${CURRENT_CODENAME} -> ${TARGET_CODENAME} ==="
+    detect_os
+    if [ "$CURRENT_CODENAME" = "$TARGET_CODENAME" ]; then
+        log "Sources ja em ${TARGET_CODENAME}; pulando."; return 0
+    fi
+    local src_old="$CURRENT_CODENAME"
+
+    # Backup dos sources antes de editar
+    run_sh "cp -a /etc/apt /etc/apt.bak_${TIMESTAMP}"
+
+    # sources.list base: REESCRITA COMPLETA (nao herda mirror invalido, como
+    # archive.debian.org apontando para suite ainda suportada).
+    if [ "$REWRITE_SOURCES_LIST" = "true" ]; then
+        rewrite_debian_sources "$TARGET_CODENAME" || return 1
+    else
+        warn "REWRITE_SOURCES_LIST=false: aplicando apenas substituicao de codename."
+        run_sh "sed -i 's/${src_old}/${TARGET_CODENAME}/g' /etc/apt/sources.list 2>/dev/null || true"
+    fi
+
+    # Demais listas (SignalWire etc.): apenas troca de codename.
+    # sury e MySQL sao reescritos adiante por fix_third_party_repos.
+    run_sh "grep -rlZ '${src_old}' /etc/apt/sources.list.d/ 2>/dev/null \
+        | xargs -0 -r sed -i 's/${src_old}/${TARGET_CODENAME}/g'"
+
+    run_sh "sed -i 's#${TARGET_CODENAME}/updates#${TARGET_CODENAME}-security#g' \
+        /etc/apt/sources.list.d/*.list 2>/dev/null || true"
+
+    run_sh "grep -rlZ 'non-free' /etc/apt/sources.list.d/ 2>/dev/null \
+        | xargs -0 -r sed -i -E '/non-free-firmware/! s/(non-free)([[:space:]]|\$)/\\1 non-free-firmware\\2/' || true"
+
+    log "Sources migrados. Repos afetados incluem SignalWire, ondrej/php (sury) e Debian base."
+    # Recria/normaliza sury e MySQL ja no codename alvo (cobre listas removidas
+    # manualmente e chaves expiradas antes do apt update).
+    fix_third_party_repos "$TARGET_CODENAME"
+    run_sh "grep -rhE '^[[:space:]]*deb ' /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null || true"
+    apt_update_checked || return 1
+}
+
+#################################
+####  FASE: upgrade OS  #########
+#################################
+phase_upgrade() {
+    log "=== FASE upgrade: dois passes para ${TARGET_CODENAME} ==="
+    detect_os
+    if [ "$CURRENT_CODENAME" = "$TARGET_CODENAME" ]; then
+        log "Ja em ${TARGET_CODENAME}; pulando upgrade."; return 0
+    fi
+    export DEBIAN_FRONTEND=noninteractive
+    confirm "Iniciar full-upgrade para ${TARGET_CODENAME}? (operacao demorada e irreversivel sem snapshot)" \
+        || die "Upgrade cancelado pelo operador." 6
+    log "Parando servicos do FluxSBC antes do upgrade (janela de manutencao)..."
+    run_sh "systemctl stop freeswitch php${PHP_VER}-fpm nginx event_guard json_cdr 2>/dev/null || true"
+    apt_update_checked || return 1
+    run apt-get -y upgrade --without-new-pkgs "${apt_opts[@]}"
+    run apt-get -y full-upgrade "${apt_opts[@]}"
+    run apt-get -y --purge autoremove
+    run_sh "dpkg --audit || true"
+    log "Upgrade concluido. REBOOT obrigatorio antes do estagio 3."
+}
+
+#################################
+####  FASE: legacy (OpenSSL/Java)
+#################################
+
+# Insere "key = val" ao final da secao [sect], se a chave ainda nao existir,
+# preservando TODAS as demais diretivas. No-op se a secao nao existir.
+add_key_to_section() {
+    local file="$1" sect="$2" key="$3" val="$4"
+    awk -v sect="$sect" -v key="$key" -v val="$val" '
+        BEGIN{insec=0; has=0}
+        /^\[.*\]/{
+            if(insec && !has){ print key" = "val }
+            cur=$0; gsub(/^\[|\][[:space:]]*$/,"",cur)
+            insec=(cur==sect); has=0
+            print; next
+        }
+        {
+            if(insec){ l=$0; sub(/^[[:space:]]+/,"",l); if(l ~ "^"key"[[:space:]]*="){has=1} }
+            print
+        }
+        END{ if(insec && !has){ print key" = "val } }
+    ' "$file" > "${file}.__tmp" && mv "${file}.__tmp" "$file"
+}
+
+install_libssl11() {
+    [ "$INSTALL_LIBSSL11" = "true" ] || { log "libssl1.1 desabilitado (INSTALL_LIBSSL11=false)."; return 0; }
+    if dpkg -l libssl1.1 2>/dev/null | grep -q '^ii'; then
+        log "libssl1.1 ja instalada."; return 0
+    fi
+    local deb="libssl1.1_${LIBSSL11_VERSION}_${ARCH}.deb"
+    local u1="http://deb.debian.org/debian/pool/main/o/openssl/${deb}"
+    local u2="https://archive.debian.org/debian/pool/main/o/openssl/${deb}"
+    log "Instalando libssl1.1 (compat ionCube PHP ${PHP_VER}) arch=${ARCH}..."
+    if is_dry; then log "[DRY-RUN] baixar+instalar ${deb} (deb.debian.org/archive)"; return 0; fi
+    if ( cd /usr/src && { wget -q "$u1" -O "$deb" || wget -q "$u2" -O "$deb"; } \
+            && dpkg -i "$deb" >>"$LOG_FILE" 2>&1 && rm -f "$deb" ); then
+        log "libssl1.1 instalada."
+    else
+        warn "Falha ao instalar libssl1.1. Ajuste LIBSSL11_VERSION; ionCube pode nao carregar."
+    fi
+}
+
+# Configura o provider legado preservando diretivas existentes (merge seguro).
+configure_openssl_legacy() {
+    local cnf="/etc/ssl/openssl.cnf"
+    local marker="# FLUX-OPENSSL-LEGACY-PROVIDER"
+    [ -f "$cnf" ] || { warn "$cnf ausente."; return 0; }
+    if grep -q "$marker" "$cnf" 2>/dev/null; then
+        log "Legacy provider ja configurado em $cnf."; return 0
+    fi
+    log "Configurando OpenSSL legacy provider (merge seguro) em $cnf..."
+    if is_dry; then log "[DRY-RUN] editar $cnf preservando engines/oid_section/ssl_conf existentes"; return 0; fi
+
+    cp "$cnf" "${cnf}.bak_${TIMESTAMP}"
+
+    local init_sect
+    init_sect=$(awk -F= '/^[[:space:]]*openssl_conf[[:space:]]*=/{gsub(/[[:space:]]/,"",$2);print $2;exit}' "$cnf")
+    if [ -z "$init_sect" ]; then
+        init_sect="openssl_init"
+        sed -i "1i openssl_conf = openssl_init" "$cnf"
+        printf '\n[openssl_init]\n' >> "$cnf"
+    fi
+
+    add_key_to_section "$cnf" "$init_sect" "providers" "provider_sect"
+
+    if grep -q '^\[provider_sect\]' "$cnf"; then
+        add_key_to_section "$cnf" "provider_sect" "default" "default_sect"
+        add_key_to_section "$cnf" "provider_sect" "legacy"  "legacy_sect"
+    else
+        printf '\n[provider_sect]\ndefault = default_sect\nlegacy = legacy_sect\n' >> "$cnf"
+    fi
+
+    grep -q '^\[default_sect\]' "$cnf" || printf '\n[default_sect]\nactivate = 1\n' >> "$cnf"
+    grep -q '^\[legacy_sect\]'  "$cnf" || printf '\n[legacy_sect]\nactivate = 1\n'  >> "$cnf"
+
+    printf '\n%s\n' "$marker" >> "$cnf"
+    chmod 644 "$cnf"
+
+    if openssl list -providers 2>/dev/null | grep -qi legacy; then
+        log "Legacy provider ativo."
+    else
+        warn "Legacy provider nao confirmado. Verifique $cnf."
+    fi
+}
+
+install_java11() {
+    [ "$INSTALL_JAVA11" = "true" ] || { log "Java 11 desabilitado (INSTALL_JAVA11=false)."; return 0; }
+    local jv
+    jv=$(java -version 2>&1 | awk -F\" '/version/{print $2}' | cut -d. -f1)
+    [ "$jv" = "11" ] && { log "Java 11 ja ativo."; return 0; }
+    log "Instalando Java 11 (Temurin/Adoptium)..."
+    if is_dry; then log "[DRY-RUN] adicionar repo Adoptium e instalar temurin-11-jdk"; return 0; fi
+    apt-get install -y wget gnupg >>"$LOG_FILE" 2>&1
+    install -d -m 0755 /etc/apt/keyrings
+    if wget -qO- https://packages.adoptium.net/artifactory/api/gpg/key/public \
+            | gpg --dearmor > /etc/apt/keyrings/adoptium.gpg 2>>"$LOG_FILE"; then
+        chmod 0644 /etc/apt/keyrings/adoptium.gpg
+        echo "deb [signed-by=/etc/apt/keyrings/adoptium.gpg] https://packages.adoptium.net/artifactory/deb ${TARGET_CODENAME} main" \
+            > /etc/apt/sources.list.d/adoptium.list
+        apt-get update -y >>"$LOG_FILE" 2>&1
+        if apt-get install -y temurin-11-jdk >>"$LOG_FILE" 2>&1; then
+            local jbin
+            jbin=$(update-alternatives --list java 2>/dev/null | grep -E 'temurin-11|java-11' | head -1)
+            [ -n "$jbin" ] && update-alternatives --set java "$jbin" >>"$LOG_FILE" 2>&1
+            log "Java 11 instalado."
+        else
+            warn "Falha ao instalar temurin-11-jdk."
+        fi
+    else
+        warn "Falha ao obter chave GPG do Adoptium; Java 11 nao instalado."
+    fi
+}
+
+phase_legacy() {
+    log "=== FASE legacy: libssl1.1 + OpenSSL legacy provider + Java 11 ==="
+    detect_os
+    if [ "${VERSION_ID:-}" != "12" ] && [ "$CURRENT_CODENAME" != "$TARGET_CODENAME" ]; then
+        warn "Fase legacy prevista para Debian 12 (atual=${CURRENT_CODENAME}). Prosseguindo com cautela."
+    fi
+    export DEBIAN_FRONTEND=noninteractive
+    install_libssl11
+    configure_openssl_legacy
+    install_java11
+}
+
+#################################
+####  FASE: PHP 7.3  ############
+#################################
+phase_php() {
+    log "=== FASE php: reinstalar PHP ${PHP_VER} via ondrej/${TARGET_CODENAME} ==="
+    export DEBIAN_FRONTEND=noninteractive
+    detect_os
+    # Garante repo sury presente e com chave valida (pode ter sido removido
+    # manualmente para contornar EXPKEYSIG durante o upgrade).
+    fix_third_party_repos "${CURRENT_CODENAME:-$TARGET_CODENAME}"
+    apt_update_checked || return 1
+
+    # Conjunto minimo do FluxSBC (php7.3-json e bundled no 7.3; nao instalar)
+    local pkgs="php${PHP_VER} php${PHP_VER}-common php${PHP_VER}-fpm php${PHP_VER}-mysql \
+php${PHP_VER}-cli php${PHP_VER}-readline php${PHP_VER}-xml php${PHP_VER}-curl php${PHP_VER}-gd \
+php${PHP_VER}-mbstring php${PHP_VER}-opcache php${PHP_VER}-imap php${PHP_VER}-geoip php${PHP_VER}-imagick"
+    run_sh "apt-get install -y ${apt_opts[*]} ${pkgs}"
+
+    # ionCube loader
+    if [ -f "$IONCUBE_SO" ]; then
+        log "ionCube ja presente: $IONCUBE_SO"
+    elif [ -f /usr/src/ioncube/ioncube_loader_lin_${PHP_VER}.so ]; then
+        run cp -f "/usr/src/ioncube/ioncube_loader_lin_${PHP_VER}.so" "/usr/lib/php/${PHP_API}/"
+    else
+        warn "ionCube ${PHP_VER} nao encontrado. Restaure de backup (php73-etc / /usr/src/ioncube)."
+    fi
+    run_sh "echo 'zend_extension = ${IONCUBE_SO}' | tee /etc/php/${PHP_VER}/fpm/conf.d/00-ioncube.ini /etc/php/${PHP_VER}/cli/conf.d/00-ioncube.ini >/dev/null"
+
+    # Corrigir socket php-fpm no nginx (bookworm pode alterar caminho)
+    local sock="/run/php/php${PHP_VER}-fpm.sock"
+    if [ -f /etc/nginx/conf.d/flux.conf ]; then
+        if grep -q 'fastcgi_pass' /etc/nginx/conf.d/flux.conf \
+           && ! grep -q "$sock" /etc/nginx/conf.d/flux.conf; then
+            warn "flux.conf nao referencia ${sock}. Ajustando fastcgi_pass."
+            run_sh "sed -i -E 's#fastcgi_pass[[:space:]]+unix:[^;]+;#fastcgi_pass unix:${sock};#g' /etc/nginx/conf.d/flux.conf"
+        fi
+    fi
+
+    # Desabilitar FPM de versoes indesejadas puxadas pelo upgrade
+    run_sh "for s in \$(systemctl list-unit-files --no-legend 'php*-fpm.service' 2>/dev/null | awk '{print \$1}' | grep -v 'php${PHP_VER}-fpm'); do systemctl disable --now \"\$s\" 2>/dev/null || true; done"
+
+    run systemctl enable "php${PHP_VER}-fpm"
+    apply_php_fpm_override
+    run systemctl restart "php${PHP_VER}-fpm"
+    run_sh "php${PHP_VER} -v | tee -a '$LOG_FILE'"
+}
+
+# Override systemd: permite ao PHP-FPM escrever em /etc/freeswitch (hardening D12).
+apply_php_fpm_override() {
+    local svc="php${PHP_VER}-fpm"
+    systemctl list-unit-files --no-legend "${svc}.service" 2>/dev/null | grep -q "^${svc}.service" \
+        || { warn "[${svc}] unit ausente; override nao aplicado."; return 0; }
+    local dir="/etc/systemd/system/${svc}.service.d"
+    local file="${dir}/flux-freeswitch-rw.conf"
+    if is_dry; then log "[DRY-RUN] criar ${file} (ReadWritePaths=/etc/freeswitch)"; return 0; fi
+    mkdir -p "$dir"
+    if ! grep -qs 'ReadWritePaths=/etc/freeswitch' "$file" 2>/dev/null; then
+        printf '[Service]\nReadWritePaths=/etc/freeswitch\n' > "$file"
+        chmod 0644 "$file"
+        systemctl daemon-reload
+        log "[${svc}] override ReadWritePaths=/etc/freeswitch aplicado."
+    else
+        log "[${svc}] override ja presente."
+    fi
+}
+
+#################################
+####  FASE: ODBC  ###############
+#################################
+phase_odbc() {
+    log "=== FASE odbc: verificar unixODBC + driver MySQL ==="
+    export DEBIAN_FRONTEND=noninteractive
+    run_sh "apt-get install -y ${apt_opts[*]} unixodbc unixodbc-dev odbcinst"
+
+    run mkdir -p "$ODBC_DRIVER_DIR"
+    # Reinstala driver libmyodbc8 do pacote misc do FluxSBC, se ausente
+    if ! ls "$ODBC_DRIVER_DIR"/libmyodbc8* >/dev/null 2>&1; then
+        if [ -f "${FLUX_SOURCE_DIR}/misc/odbc.tar.gz" ]; then
+            log "Reinstalando driver libmyodbc8 a partir do misc do FluxSBC."
+            run_sh "cd '${FLUX_SOURCE_DIR}/misc' && tar -xzf odbc.tar.gz && \
+                cp -rf libmyodbc8* '${ODBC_DRIVER_DIR}/' 2>/dev/null || \
+                cp -rf odbc_conf/libmyodbc8* '${ODBC_DRIVER_DIR}/' 2>/dev/null || true"
+        else
+            warn "Driver libmyodbc8 ausente e misc/odbc.tar.gz nao encontrado."
+        fi
+    fi
+
+    # Diagnostico
+    run_sh "odbcinst -q -d 2>/dev/null || true"
+    run_sh "cat /etc/odbcinst.ini 2>/dev/null || true"
+    if command -v isql >/dev/null 2>&1; then
+        run_sh "isql -v ${DB_NAME} 2>&1 <<<'quit' | tail -5 || true"
+    fi
+}
+
+#################################
+####  FASE: modulos .so  ########
+#################################
+phase_modules() {
+    log "=== FASE modules: recompilar .so customizados contra novos headers ==="
+    [ -d "$FS_MOD_DIR" ] || { warn "Dir de modulos ${FS_MOD_DIR} ausente; pulando."; return 0; }
+    export DEBIAN_FRONTEND=noninteractive
+    run_sh "apt-get install -y ${apt_opts[*]} git build-essential cmake automake autoconf \
+libtool pkg-config libssl-dev libncurses5-dev libfreeswitch-dev"
+
+    if [ ! -e /usr/include/freeswitch/switch.h ]; then
+        warn "Headers do FreeSWITCH (libfreeswitch-dev) nao encontrados. Verifique o repo SignalWire."
+    fi
+
+    local entry name url build
+    build="/tmp/flux_modbuild_${TIMESTAMP}"
+    run mkdir -p "$build"
+    for entry in "${CUSTOM_MODULES[@]}"; do
+        name="${entry%%|*}"; url="${entry##*|}"
+        log "Recompilando ${name} de ${url}"
+        run_sh "cd '$build' && rm -rf '$name' && git clone --depth 1 '$url' '$name'"
+        run_sh "cd '$build/$name' && sed -i 's|^FS_DIR=.*|FS_DIR=${FS_MOD_DIR}|' Makefile 2>/dev/null || true"
+        run_sh "cd '$build/$name' && make -j\$(nproc) && make install"
+        if [ -f "${FS_MOD_DIR}/${name}.so" ]; then
+            log "${name}.so instalado."
+        else
+            warn "${name}.so nao encontrado apos build. Verifique o log."
+        fi
+    done
+}
+
+#################################
+####  FASE: finalizacao  ########
+#################################
+phase_finalize() {
+    log "=== FASE finalize: migracao Git (clone) + symlinks + permissoes + migrations ==="
+
+    # 1) Migracao Git por CLONE novo (historias independentes)
+    migrate_git_repo
+
+    # 2) Symlinks para a nova arvore (webroot + scripts Lua)
+    refresh_symlinks
+
+    # 3) Migrations de banco
+    if [ "$SKIP_MIGRATIONS" != "true" ]; then
+        run_migrations
+    else
+        log "Migrations puladas (--skip-migrations)."
+    fi
+
+    # 4) Permissoes (alinhado ao normalize_flux)
+    if id www-data >/dev/null 2>&1; then
+        run_sh "chown -Rf www-data:www-data '${WWWDIR}/flux' 2>/dev/null || true"
+        run_sh "chown -Rf www-data:www-data '${FLUX_SOURCE_DIR}/web_interface/flux' 2>/dev/null || true"
+        run_sh "chmod -Rf 755 '${WWWDIR}/flux' 2>/dev/null || true"
+        run_sh "chmod -Rf 755 '${FLUX_SOURCE_DIR}' 2>/dev/null || true"
+    fi
+
+    # 5) Recarregar servicos
+    run systemctl daemon-reload
+    run_sh "nginx -t && systemctl restart nginx || warn 'nginx -t falhou'"
+    run systemctl restart "php${PHP_VER}-fpm"
+    run systemctl restart freeswitch
+}
+
+# Migracao entre repositorios de historia INDEPENDENTE: clone novo, preservando
+# a arvore atual em ${FLUX_SOURCE_DIR}_legado_<timestamp> (nao deleta nada).
+migrate_git_repo() {
+    [ -d "$FLUX_SOURCE_DIR" ] || { warn "Dir ${FLUX_SOURCE_DIR} ausente."; return 0; }
+    local cur legado po
+    cur="$(git -C "$FLUX_SOURCE_DIR" remote get-url "$GIT_REMOTE" 2>/dev/null || echo '')"
+    log "Origem Git atual: ${cur:-<nenhuma>}"
+
+    if [ "$cur" = "$GIT_URL_NEW" ]; then
+        log "Repositorio ja e o novo; pull incremental."
+        run git -C "$FLUX_SOURCE_DIR" fetch "$GIT_REMOTE"
+        run_sh "git -C '$FLUX_SOURCE_DIR' checkout '$GIT_BRANCH' 2>/dev/null || true"
+        run git -C "$FLUX_SOURCE_DIR" pull --ff-only "$GIT_REMOTE" "$GIT_BRANCH" \
+            || warn "pull --ff-only falhou; resolva manualmente."
+        return 0
+    fi
+
+    confirm "Migrar de '${cur:-<nenhuma>}' para '${GIT_URL_NEW}' via CLONE novo (historias independentes)?" \
+        || { warn "Migracao Git pulada pelo operador."; return 0; }
+
+    legado="${FLUX_SOURCE_DIR}_legado_${TIMESTAMP}"
+    run mv "$FLUX_SOURCE_DIR" "$legado"
+    if ! run git clone "$GIT_URL_NEW" "$FLUX_SOURCE_DIR"; then
+        err "git clone falhou. Restaurando arvore legada."
+        run mv "$legado" "$FLUX_SOURCE_DIR"
+        return 1
+    fi
+    run_sh "git -C '$FLUX_SOURCE_DIR' checkout '$GIT_BRANCH' 2>/dev/null || true"
+    log "Novo repositorio clonado. Legado preservado em: ${legado}"
+
+    # Recompila catalogos gettext (.mo) na nova arvore, se houver .po
+    if ! is_dry; then
+        while IFS= read -r po; do
+            [ -n "$po" ] || continue
+            msgfmt "$po" -o "${po%.po}.mo" 2>>"$LOG_FILE" || true
+        done < <(find "$FLUX_SOURCE_DIR" -type f -name 'messages.po' 2>/dev/null)
+    fi
+
+    warn "Conteudo NAO versionado da arvore antiga ficou em ${legado}."
+    warn "Runtime (/var/lib/flux, /etc/freeswitch, /etc/nginx) foi preservado; revise diffs manuais se necessario."
+}
+
+# (Re)cria symlinks apontando para a nova arvore.
+refresh_symlinks() {
+    # Scripts Lua (frágil apos upgrade do pacote freeswitch)
+    local link="${FS_DIR}/scripts"
+    local target="${FLUX_SOURCE_DIR}/freeswitch/scripts"
+    if [ -d "$target" ]; then
+        if [ ! -L "$link" ] && [ -e "$link" ]; then
+            run_sh "mv -f '$link' '/tmp/fs_scripts.old_${TIMESTAMP}'"
+        fi
+        run ln -sfn "$target" "$link"
+        log "Symlink Lua: ${link} -> ${target}"
+    else
+        warn "Alvo do symlink Lua ausente: $target"
+    fi
+
+    # Webroot
+    [ -d "${FLUX_SOURCE_DIR}/web_interface/flux" ] \
+        && run ln -sfn "${FLUX_SOURCE_DIR}/web_interface/flux" "${WWWDIR}/flux" \
+        || warn "web_interface/flux ausente na nova arvore."
+    [ -d "${FLUX_SOURCE_DIR}/freeswitch/fs" ] \
+        && run ln -sfn "${FLUX_SOURCE_DIR}/freeswitch/fs" "${WWWDIR}/fs" \
+        || warn "freeswitch/fs ausente na nova arvore."
+}
+
+run_migrations() {
+    local mdir="${FLUX_SOURCE_DIR}/database/updates"
+    [ -d "$mdir" ] || { warn "Dir de migrations ausente: $mdir"; return 0; }
+    resolve_db_credentials
+    [ -n "$DB_PASS" ] || { warn "Sem credencial de DB; pulando migrations."; return 0; }
+    if is_dry; then log "[DRY-RUN] aplicar migrations pendentes em $mdir"; return 0; fi
+
+    local cnf; cnf="$(mysql_cnf)"
+    local log_table="sql_migration_history"
+    mysql --defaults-extra-file="$cnf" "$DB_NAME" -N -B -e \
+        "CREATE TABLE IF NOT EXISTS ${log_table}(id INT AUTO_INCREMENT PRIMARY KEY, sql_file_name VARCHAR(255), applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);"
+    local f fn applied
+    for f in $(ls "$mdir"/*.sql 2>/dev/null | sort); do
+        fn="$(basename "$f")"
+        applied="$(mysql --defaults-extra-file="$cnf" "$DB_NAME" -N -B \
+            -e "SELECT COUNT(*) FROM ${log_table} WHERE sql_file_name='${fn}';")"
+        if [ "${applied:-0}" -eq 0 ]; then
+            log "Aplicando migration: $fn"
+            if mysql --defaults-extra-file="$cnf" "$DB_NAME" < "$f"; then
+                mysql --defaults-extra-file="$cnf" "$DB_NAME" \
+                    -e "INSERT INTO ${log_table}(sql_file_name) VALUES('${fn}');"
+            else
+                err "Falha na migration $fn"
+            fi
+        fi
+    done
+    rm -f "$cnf"; TMP_MYCNF=""
+}
+
+#################################
+####  FASE: smoke test  #########
+#################################
+phase_smoke() {
+    log "=== FASE smoke: validacao pos-upgrade ==="
+    local fail=0
+    check_active() {
+        if systemctl is-active --quiet "$1"; then log "servico $1: ativo";
+        else err "servico $1: INATIVO"; fail=$((fail+1)); fi
+    }
+    check_active "php${PHP_VER}-fpm"
+    check_active nginx
+    check_active freeswitch
+    systemctl list-unit-files --no-legend 'mysql*.service' 2>/dev/null | grep -q . && check_active mysql
+
+    run_sh "php${PHP_VER} -v | grep -i ioncube && echo 'ionCube: OK' || echo 'ionCube: AUSENTE'"
+    run_sh "nginx -t 2>&1 | tail -2"
+
+    if command -v fs_cli >/dev/null 2>&1; then
+        run_sh "fs_cli -x 'version' 2>/dev/null | head -1 || true"
+        run_sh "fs_cli -x 'sofia status' 2>/dev/null | head -20 || true"
+        local m
+        for entry in "${CUSTOM_MODULES[@]}"; do
+            m="${entry%%|*}"
+            run_sh "fs_cli -x 'module_exists ${m}' 2>/dev/null | grep -qi true \
+                && echo 'modulo ${m}: carregado' || echo 'modulo ${m}: NAO carregado'"
+        done
+    else
+        warn "fs_cli indisponivel para checagem SIP."
+    fi
+
+    # Conectividade DB
+    resolve_db_credentials
+    if [ -n "$DB_PASS" ] && ! is_dry; then
+        local cnf; cnf="$(mysql_cnf)"
+        mysql --defaults-extra-file="$cnf" "$DB_NAME" -e "SELECT 1;" >/dev/null 2>&1 \
+            && log "conexao MySQL (${DB_USER}@${DB_NAME}): OK" \
+            || { err "conexao MySQL falhou"; fail=$((fail+1)); }
+        rm -f "$cnf"; TMP_MYCNF=""
+    fi
+
+    # Web local
+    run_sh "curl -k -s -o /dev/null -w 'HTTP %{http_code}\n' https://$NGINX_URL/ 2>/dev/null || true"
+
+    if [ "$fail" -eq 0 ]; then log "Smoke test: SUCESSO."; else err "Smoke test: ${fail} falha(s)."; fi
+    return "$fail"
+}
+
+#################################
+####  ROLLBACK  #################
+#################################
+do_rollback() {
+    log "=== ROLLBACK: restaurar camada FluxSBC de backup ==="
+    warn "Rollback de S.O. (Bookworm->Bullseye) NAO e feito aqui: use o SNAPSHOT da VM."
+    warn "Este rollback restaura app/config/DB para o caso de o SO estar OK e a camada FluxSBC ter quebrado."
+    [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ] || die "Informe --backup-dir valido." 7
+
+    if [ -f "${BACKUP_DIR}/SHA256SUMS" ]; then
+        run_sh "cd '$BACKUP_DIR' && sha256sum -c SHA256SUMS" \
+            || confirm "Checksums do backup falharam. Continuar mesmo assim?" || exit 8
+    fi
+    confirm "Restaurar FluxSBC a partir de ${BACKUP_DIR}? Isso sobrescreve configs atuais." || exit 0
+
+    local g
+    for g in freeswitch-etc freeswitch-mods freeswitch-misc php73-etc nginx-etc \
+             mysql-etc odbc cron sudoers systemd fail2ban chrony openssl flux-runtime flux-app; do
+        if [ -f "${BACKUP_DIR}/${g}.tar.gz" ]; then
+            log "Restaurando grupo: $g"
+            run tar -xzpf "${BACKUP_DIR}/${g}.tar.gz" -C / --absolute-names
+        fi
+    done
+
+    # Banco
+    if [ -f "${BACKUP_DIR}/mysql-${DB_NAME}.sql.gz" ]; then
+        resolve_db_credentials
+        if [ -n "$DB_PASS" ]; then
+            confirm "Restaurar o banco '${DB_NAME}' do dump? (sobrescreve dados atuais)" && {
+                local cnf; cnf="$(mysql_cnf)"
+                run_sh "zcat '${BACKUP_DIR}/mysql-${DB_NAME}.sql.gz' | mysql --defaults-extra-file='$cnf'"
+                rm -f "$cnf"; TMP_MYCNF=""
+            }
+        else
+            warn "Sem credencial de DB; dump nao restaurado."
+        fi
+    fi
+
+    run systemctl daemon-reload
+    run_sh "nginx -t && systemctl restart nginx || true"
+    run_sh "systemctl restart php${PHP_VER}-fpm 2>/dev/null || true"
+    run systemctl restart freeswitch
+    log "Rollback da camada FluxSBC concluido. Valide com --phase smoke."
+}
+
+#################################
+####  orquestracao  #############
+#################################
+run_phase() {
+    local name="$1"
+    if [ "$FORCE" != "true" ] && state_done "$name"; then
+        log "Fase '${name}' ja concluida (use --force para repetir). Pulando."
+        return 0
+    fi
+    case "$name" in
+        check)    phase_check ;;
+        prepare)  phase_prepare ;;
+        sources)  phase_sources ;;
+        upgrade)  phase_upgrade ;;
+        legacy)   phase_legacy ;;
+        php)      phase_php ;;
+        odbc)     phase_odbc ;;
+        modules)  phase_modules ;;
+        finalize) phase_finalize ;;
+        smoke)    phase_smoke ;;
+        *) die "fase desconhecida: $name" ;;
+    esac
+    local rc=$?
+    [ "$rc" -eq 0 ] && state_mark "$name"
+    return "$rc"
+}
+
+run_stage() {
+    case "$1" in
+        1) for p in check prepare; do run_phase "$p" || die "estagio 1 abortado."; done
+           log "ESTAGIO 1 OK. REBOOTE e execute: $0 --stage 2" ;;
+        2) for p in check sources upgrade; do run_phase "$p" || die "estagio 2 abortado."; done
+           log "ESTAGIO 2 OK. REBOOTE e execute: $0 --stage 3" ;;
+        3) for p in legacy php odbc modules finalize smoke; do run_phase "$p" || warn "fase '$p' com falha; revise o log."; done
+           log "ESTAGIO 3 concluido. Revise o smoke test acima." ;;
+        *) die "estagio invalido: $1 (use 1, 2 ou 3)" ;;
+    esac
+}
+
+#################################
+####  menu interativo  ##########
+#################################
+
+# Fases oferecidas no menu. Se a sua versao do script tiver fases extras
+# (ex: repos), basta acrescentar o nome aqui.
+if [ -z "${MENU_PHASES+x}" ]; then
+    MENU_PHASES=(check prepare sources upgrade legacy php odbc modules finalize smoke)
+fi
+
+menu_status() {
+    local dr="NAO"; is_dry && dr="SIM"
+    local done_list="nenhuma"
+    if [ -f "$STATE_FILE" ]; then
+        done_list="$(tr '\n' ' ' < "$STATE_FILE" | sed 's/[[:space:]]*$//')"
+        [ -n "$done_list" ] || done_list="nenhuma"
+    fi
+    echo
+    echo "==============================================================="
+    echo " FluxSBC - Upgrade Debian -> ${TARGET_CODENAME}"
+    echo "==============================================================="
+    echo " Servidor : ${SERVER_LABEL}"
+    echo " SO atual : ${CURRENT_CODENAME:-?}  |  Flux: ${FLUX_SOURCE_DIR}"
+    echo " DRY-RUN  : ${dr}"
+    echo " Backup   : ${BACKUP_DIR:-<nao informado>}"
+    echo " Fases OK : ${done_list}"
+    echo " Log      : ${LOG_FILE}"
+    echo "---------------------------------------------------------------"
+}
+
+menu_pause() {
+    echo
+    read -r -p "Pressione ENTER para voltar ao menu... " _ || true
+}
+
+menu_phases() {
+    local i=1 p choice
+    echo
+    echo " Fases disponiveis:"
+    for p in "${MENU_PHASES[@]}"; do
+        if state_done "$p"; then
+            printf "  %2d) %-10s [ja concluida]\n" "$i" "$p"
+        else
+            printf "  %2d) %-10s\n" "$i" "$p"
+        fi
+        i=$((i + 1))
+    done
+    echo "   0) Voltar"
+    echo
+    read -r -p "Fase: " choice || return 0
+    [ "$choice" = "0" ] && return 0
+    case "$choice" in
+        ''|*[!0-9]*) echo "Opcao invalida."; return 0 ;;
+    esac
+    if [ "$choice" -lt 1 ] || [ "$choice" -gt "${#MENU_PHASES[@]}" ]; then
+        echo "Opcao invalida."; return 0
+    fi
+    local sel="${MENU_PHASES[$((choice - 1))]}"
+    is_dry || confirm "Executar a fase '${sel}' AGORA neste servidor?" || return 0
+    run_phase "$sel" || warn "fase '${sel}' retornou erro; revise o log."
+}
+
+menu_backup_dir() {
+    local d
+    echo
+    read -r -p "Caminho do diretorio de backup (vazio = manter atual): " d || return 0
+    [ -z "$d" ] && return 0
+    if [ -d "$d" ]; then
+        BACKUP_DIR="$d"; log "Backup dir definido: $BACKUP_DIR"
+    else
+        echo "Diretorio inexistente: $d"
+    fi
+}
+
+main_menu() {
+    detect_os
+    local opt
+    while true; do
+        menu_status
+        echo "  1) Estagio 1 - preparar (check + prepare)      -> depois REBOOT"
+        echo "  2) Estagio 2 - migrar sources + upgrade do SO  -> depois REBOOT"
+        echo "  3) Estagio 3 - legacy/PHP/ODBC/modulos/Git/smoke"
+        echo "  4) Executar uma fase individual"
+        echo "  5) Alternar DRY-RUN"
+        echo "  6) Definir diretorio de backup"
+        echo "  7) Rollback da camada FluxSBC (exige backup)"
+        echo "  8) Ajuda (--help)"
+        echo "  0) Sair"
+        echo
+        read -r -p "Opcao: " opt || { echo; return 0; }
+        case "$opt" in
+            1|2|3)
+                if ! is_dry; then
+                    confirm "Executar o ESTAGIO ${opt} AGORA em '${SERVER_LABEL}'?" || { menu_pause; continue; }
+                fi
+                run_stage "$opt" || warn "estagio ${opt} retornou erro; revise o log."
+                menu_pause
+                ;;
+            4) menu_phases; menu_pause ;;
+            5)
+                if is_dry; then DRY_RUN="false"; log "DRY-RUN desativado (execucao REAL)."
+                else DRY_RUN="true"; log "DRY-RUN ativado (nenhuma alteracao sera aplicada)."; fi
+                ;;
+            6) menu_backup_dir ;;
+            7)
+                if [ -z "$BACKUP_DIR" ]; then
+                    echo "Informe primeiro o diretorio de backup (opcao 6)."
+                else
+                    do_rollback || warn "rollback retornou erro; revise o log."
+                fi
+                menu_pause
+                ;;
+            8) "$0" --help | ${PAGER:-less} 2>/dev/null || "$0" --help; menu_pause ;;
+            0) log "Saindo do menu."; return 0 ;;
+            *) echo "Opcao invalida." ;;
+        esac
+    done
+}
+
+#################################
+####  parse de argumentos  ######
+#################################
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --dry-run) DRY_RUN="true" ;;
+        --rollback) DO_ROLLBACK="true" ;;
+        --yes|-y) ASSUME_YES="true" ;;
+        --skip-migrations) SKIP_MIGRATIONS="true" ;;
+        --force) FORCE="true" ;;
+        --stage) STAGE="${2:-}"; shift ;;
+        --phase) SINGLE_PHASE="${2:-}"; shift ;;
+        --backup-dir) BACKUP_DIR="${2:-}"; shift ;;
+        --config=*) : ;;  # ja carregado no topo
+        -h|--help) usage 0 ;;
+        *) die "argumento desconhecido: $1 (use --help)" ;;
+    esac
+    shift
+done
+
+mkdir -p "$LOG_DIR"; touch "$LOG_FILE"
+log "FluxSBC upgrade | dry_run=${DRY_RUN} | alvo=${TARGET_CODENAME} | log=${LOG_FILE}"
+is_dry && log "MODO DRY-RUN: nenhuma alteracao sera aplicada."
+
+if [ "$DO_ROLLBACK" = "true" ]; then
+    do_rollback
+    exit $?
+fi
+
+if [ -n "$SINGLE_PHASE" ]; then
+    run_phase "$SINGLE_PHASE"; exit $?
+fi
+
+if [ -n "$STAGE" ]; then
+    run_stage "$STAGE"; exit $?
+fi
+
+# Sem stage/phase: menu interativo (apenas em terminal). Em execucao nao
+# interativa (cron, pipe, redirecionamento) mantem o aviso e sai sem agir.
+if [ -t 0 ] && [ -t 1 ] && [ "$ASSUME_YES" != "true" ]; then
+    main_menu
+    exit $?
+fi
+
+log "Nenhum --stage/--phase informado (execucao nao interativa)."
+log "Sequencia: --stage 1 (reboot) -> --stage 2 (reboot) -> --stage 3"
+log "Simulacao: adicione --dry-run a qualquer chamada."
+exit 0
