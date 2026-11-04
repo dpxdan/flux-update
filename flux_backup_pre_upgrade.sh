@@ -157,8 +157,12 @@ EOF
     local dump="${BACKUP_DIR}/mysql-${DB_NAME}.sql.gz"
     log_message "Dump do banco '${DB_NAME}' (usuario ${DB_USER}@${DB_HOST})..."
 
+    # --no-tablespaces: MySQL >= 8.0.21 exige PROCESS para exportar
+    # tablespaces; o banco do FluxSBC nao usa tablespaces gerais e o
+    # usuario da aplicacao nao tem (nem deve ter) esse privilegio global.
     if mysqldump --defaults-extra-file="$TMP_MYCNF" \
         --single-transaction --quick --routines --triggers --events \
+        --no-tablespaces \
         --databases "$DB_NAME" 2>>"$LOG_FILE" | gzip -c > "$dump"; then
         if [ -s "$dump" ] && gzip -t "$dump" 2>>"$LOG_FILE"; then
             log_message "[mysql] OK ($(du -h "$dump" | cut -f1))"
