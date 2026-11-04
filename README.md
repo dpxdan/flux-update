@@ -89,6 +89,18 @@ A seguir, cada variável do template com explicação, valor padrão no template
   - Exemplo: GIT_BRANCH="master" ou "main"
   - Observação: ajuste conforme convenções do novo repositório.
 
+- MYSQL_APT_COMPONENT
+  - Valor padrão no template: "mysql-8.0"
+  - Descrição: Série do MySQL gravada em `/etc/apt/sources.list.d/mysql.list` (repo.mysql.com).
+  - Valores: "mysql-8.0" | "mysql-8.4-lts"
+  - Observação: deve ser a mesma série já instalada (`dpkg -l mysql-community-server`). Trocar a série aqui equivale a fazer upgrade do MySQL durante o upgrade do SO.
+
+- MANAGE_MYSQL_REPO
+  - Valor padrão no template: "auto"
+  - Descrição: Controla se o script reescreve chave e lista do repo.mysql.com.
+  - Valores: "auto" (só quando o host já usa repo.mysql.com ou mysql-community-server) | "true" | "false"
+  - Observação: com "auto", hosts com MariaDB/MySQL do Debian não recebem o repo da Oracle (evita troca do `mysql-common`).
+
 - BACKUP_ROOT
   - Valor padrão no template: "/var/backups/flux"
   - Descrição: Diretório raiz onde ficam os backups pré-upgrade (gerados por flux_backup_pre_upgrade.sh).
@@ -133,6 +145,21 @@ Além das variáveis do template, o script suporta/usa outras variáveis (com va
 - PHP_API — string do diretório de extensões (usada para ionCube path); normalmente definida no script conforme PHP_VER.
 - DEBIAN_MIRROR, SECURITY_MIRROR, DEBIAN_COMPONENTS — controle de repositórios APT.
 - ENABLE_DEB_SRC, REWRITE_SOURCES_LIST — controle da reescrita de /etc/apt/sources.list.
+
+Pré-check (somente leitura)
+---------------------------
+`flux_precheck.sh` coleta, sem alterar o sistema, os dados que decidem se o upgrade pode rodar: SO/arquitetura/disco, repositórios APT (token SignalWire, sury, MySQL), MySQL e `sql_migration_history`, FreeSWITCH e módulos fora do dpkg, PHP/ionCube, ODBC, nginx/TLS, Git em `FLUX_SOURCE_DIR` (inclui acesso ao repositório novo), `STATE_FILE` e backups.
+```bash
+sudo ./flux_precheck.sh --config=config_<label>.conf | tee /root/precheck_<label>.txt
+```
+Saída: `0` sem itens ERRO, `4` com itens ERRO (bloqueantes), `1` uso/permissão.
+
+Migrations (fase finalize)
+--------------------------
+- Lista as pendentes antes de aplicar; em `--dry-run` apenas lista (consultas SELECT).
+- Histórico `sql_migration_history` ausente ou vazio: aborta (todas seriam reaplicadas). Para forçar: `ALLOW_FULL_MIGRATIONS=true`.
+- Pede confirmação com a contagem e para na primeira migration com falha.
+- Falha nas migrations deixa a fase `finalize` sem marcar como concluída; repetir com `--phase finalize --force`.
 
 Exemplo de config_<label>.conf
 ------------------------------

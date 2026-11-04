@@ -16,3 +16,9 @@ Icon
 .Trashes
 .VolumeIcon.icns
 .com.apple.timemachine.donotpresent
+### Configs por servidor (dados reais de producao)
+config_*.conf
+!config.example.conf
+
+### Saidas do flux_precheck.sh (dados do cliente)
+precheck_*.txt

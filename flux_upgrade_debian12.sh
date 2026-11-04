@@ -78,6 +78,14 @@ DEBIAN_COMPONENTS="${DEBIAN_COMPONENTS:-main contrib non-free non-free-firmware}
 ENABLE_DEB_SRC="${ENABLE_DEB_SRC:-auto}"   # auto|true|false
 REWRITE_SOURCES_LIST="${REWRITE_SOURCES_LIST:-true}"
 
+# Repo MySQL (repo.mysql.com)
+# MYSQL_APT_COMPONENT: serie do servidor no mysql.list (mysql-8.0, mysql-8.4-lts).
+#   Deve ser a MESMA serie ja instalada; trocar de serie aqui = upgrade de MySQL.
+# MANAGE_MYSQL_REPO: auto = so gerencia se o host ja usa repo.mysql.com ou
+#   mysql-community-server; true = sempre; false = nunca.
+MYSQL_APT_COMPONENT="${MYSQL_APT_COMPONENT:-mysql-8.0}"
+MANAGE_MYSQL_REPO="${MANAGE_MYSQL_REPO:-auto}"
+
 # PHP alvo (requisito CodeIgniter 2)
 PHP_VER="${PHP_VER:-7.3}"
 PHP_API="${PHP_API:-20180731}"   # extension dir do PHP 7.3
@@ -349,6 +357,17 @@ apt_update_checked() {
 ####  repos de terceiros  #######
 #################################
 
+# Retorna 0 se o repo MySQL da Oracle deve ser gerenciado neste host.
+mysql_repo_in_use() {
+    case "$MANAGE_MYSQL_REPO" in
+        true)  return 0 ;;
+        false) return 1 ;;
+    esac
+    grep -rqs 'repo\.mysql\.com' /etc/apt/sources.list /etc/apt/sources.list.d/ && return 0
+    dpkg -l mysql-community-server 2>/dev/null | grep -q '^ii' && return 0
+    return 1
+}
+
 # Corrige EXPKEYSIG/NO_PUBKEY nos repos sury (PHP) e MySQL:
 #   - baixa os keyrings atuais (sury rotacionou a chave; a chave MySQL
 #     importada via apt-key expirou);
@@ -403,6 +422,14 @@ fix_third_party_repos() {
     fi
 
     # --- MySQL (repo.mysql.com) ---
+    # So gerencia o repo da Oracle quando o host ja o utiliza. Em hosts com
+    # MariaDB/MySQL do Debian, criar o repo traria mysql-common da Oracle no
+    # proximo upgrade.
+    if ! mysql_repo_in_use; then
+        log "repo.mysql.com nao utilizado neste host; repo MySQL NAO alterado."
+        return 0
+    fi
+
     # Se o keyring do pacote existir mas NAO pertencer a nenhum pacote dpkg,
     # foi criado por execucao anterior deste script: remover evita o prompt
     # interativo do postinst do mysql-apt-config.
@@ -434,7 +461,7 @@ fix_third_party_repos() {
 # Regeneravel via 'dpkg-reconfigure mysql-apt-config'; fallback de chave em
 # /etc/apt/trusted.gpg.d/mysql-flux.gpg cobre listas sem signed-by.
 deb [signed-by=${kr_mysql}] http://repo.mysql.com/apt/debian/ ${codename} mysql-apt-config
-deb [signed-by=${kr_mysql}] http://repo.mysql.com/apt/debian/ ${codename} mysql-8.0
+deb [signed-by=${kr_mysql}] http://repo.mysql.com/apt/debian/ ${codename} ${MYSQL_APT_COMPONENT}
 deb [signed-by=${kr_mysql}] http://repo.mysql.com/apt/debian/ ${codename} mysql-tools
 EOF
         log "Repo MySQL reescrito: ${list_mysql} (${codename})"
@@ -833,9 +860,11 @@ phase_finalize() {
     # 2) Symlinks para a nova arvore (webroot + scripts Lua)
     refresh_symlinks
 
-    # 3) Migrations de banco
+    # 3) Migrations de banco (falha nao impede permissoes/restart, mas deixa
+    #    a fase sem marcar como concluida)
+    local mig_rc=0
     if [ "$SKIP_MIGRATIONS" != "true" ]; then
-        run_migrations
+        run_migrations || mig_rc=$?
     else
         log "Migrations puladas (--skip-migrations)."
     fi
@@ -853,6 +882,13 @@ phase_finalize() {
     run_sh "nginx -t && systemctl restart nginx || warn 'nginx -t falhou'"
     run systemctl restart "php${PHP_VER}-fpm"
     run systemctl restart freeswitch
+    local fs_rc=$?
+
+    if [ "$mig_rc" -ne 0 ]; then
+        warn "Migrations nao concluidas; fase finalize NAO marcada. Repita com --phase finalize --force."
+        return "$mig_rc"
+    fi
+    return "$fs_rc"
 }
 
 # Migracao entre repositorios de historia INDEPENDENTE: clone novo, preservando
@@ -921,33 +957,95 @@ refresh_symlinks() {
         || warn "freeswitch/fs ausente na nova arvore."
 }
 
+# Consulta escalar no banco (-N -B). Uso: db_scalar <cnf> <sql>
+db_scalar() {
+    mysql --defaults-extra-file="$1" "$DB_NAME" -N -B -e "$2" 2>>"$LOG_FILE"
+}
+
+# Aplica migrations pendentes de database/updates, registrando cada uma em
+# sql_migration_history. Protecoes:
+#   - lista as pendentes antes de aplicar (tambem em --dry-run, so leitura);
+#   - historico ausente/vazio = TODAS seriam aplicadas: aborta, salvo
+#     ALLOW_FULL_MIGRATIONS=true;
+#   - pede confirmacao com a contagem;
+#   - para na primeira migration com falha.
+# Retorno: 0 = ok/nada a fazer/pulado pelo operador; 1 = abortado ou falha.
 run_migrations() {
     local mdir="${FLUX_SOURCE_DIR}/database/updates"
+    local log_table="sql_migration_history"
     [ -d "$mdir" ] || { warn "Dir de migrations ausente: $mdir"; return 0; }
     resolve_db_credentials
     [ -n "$DB_PASS" ] || { warn "Sem credencial de DB; pulando migrations."; return 0; }
-    if is_dry; then log "[DRY-RUN] aplicar migrations pendentes em $mdir"; return 0; fi
+
+    local -a files=() pending=()
+    local f fn applied has_table applied_total=0
+    while IFS= read -r f; do
+        [ -n "$f" ] && files+=("$f")
+    done < <(find "$mdir" -maxdepth 1 -type f -name '*.sql' 2>/dev/null | sort)
+    [ "${#files[@]}" -gt 0 ] || { log "Nenhuma migration em $mdir."; return 0; }
 
     local cnf; cnf="$(mysql_cnf)"
-    local log_table="sql_migration_history"
-    mysql --defaults-extra-file="$cnf" "$DB_NAME" -N -B -e \
-        "CREATE TABLE IF NOT EXISTS ${log_table}(id INT AUTO_INCREMENT PRIMARY KEY, sql_file_name VARCHAR(255), applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);"
-    local f fn applied
-    for f in $(ls "$mdir"/*.sql 2>/dev/null | sort); do
+
+    if ! has_table="$(db_scalar "$cnf" "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='${DB_NAME}' AND table_name='${log_table}';")"; then
+        err "Falha ao consultar o banco '${DB_NAME}'; migrations NAO aplicadas."
+        rm -f "$cnf"; TMP_MYCNF=""; return 1
+    fi
+    if [ "$has_table" = "1" ]; then
+        applied_total="$(db_scalar "$cnf" "SELECT COUNT(*) FROM ${log_table};")"
+        applied_total="${applied_total:-0}"
+    fi
+
+    for f in "${files[@]}"; do
         fn="$(basename "$f")"
-        applied="$(mysql --defaults-extra-file="$cnf" "$DB_NAME" -N -B \
-            -e "SELECT COUNT(*) FROM ${log_table} WHERE sql_file_name='${fn}';")"
-        if [ "${applied:-0}" -eq 0 ]; then
-            log "Aplicando migration: $fn"
-            if mysql --defaults-extra-file="$cnf" "$DB_NAME" < "$f"; then
-                mysql --defaults-extra-file="$cnf" "$DB_NAME" \
-                    -e "INSERT INTO ${log_table}(sql_file_name) VALUES('${fn}');"
-            else
-                err "Falha na migration $fn"
-            fi
+        applied=0
+        if [ "$has_table" = "1" ]; then
+            applied="$(db_scalar "$cnf" "SELECT COUNT(*) FROM ${log_table} WHERE sql_file_name='${fn//\'/\'\'}';")"
+        fi
+        [ "${applied:-0}" -eq 0 ] && pending+=("$f")
+    done
+
+    log "Migrations: arquivos=${#files[@]} registradas=${applied_total} pendentes=${#pending[@]}"
+    if [ "${#pending[@]}" -eq 0 ]; then
+        log "Nenhuma migration pendente."
+        rm -f "$cnf"; TMP_MYCNF=""; return 0
+    fi
+    for f in "${pending[@]}"; do log "  pendente: $(basename "$f")"; done
+
+    if is_dry; then
+        log "[DRY-RUN] nenhuma migration aplicada."
+        rm -f "$cnf"; TMP_MYCNF=""; return 0
+    fi
+
+    if [ "$applied_total" -eq 0 ] && [ "${ALLOW_FULL_MIGRATIONS:-false}" != "true" ]; then
+        err "Historico '${log_table}' ausente ou vazio: TODAS as ${#files[@]} migrations seriam aplicadas."
+        err "Registre as ja aplicadas em ${log_table} ou aplique manualmente; para forcar: ALLOW_FULL_MIGRATIONS=true."
+        rm -f "$cnf"; TMP_MYCNF=""; return 1
+    fi
+
+    if ! confirm "Aplicar ${#pending[@]} migration(s) pendente(s) em '${DB_NAME}'?"; then
+        warn "Migrations puladas pelo operador."
+        rm -f "$cnf"; TMP_MYCNF=""; return 0
+    fi
+
+    if [ "$has_table" != "1" ]; then
+        db_scalar "$cnf" "CREATE TABLE IF NOT EXISTS ${log_table}(id INT AUTO_INCREMENT PRIMARY KEY, sql_file_name VARCHAR(255), applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);" \
+            || { err "Falha ao criar ${log_table}."; rm -f "$cnf"; TMP_MYCNF=""; return 1; }
+    fi
+
+    local rc=0
+    for f in "${pending[@]}"; do
+        fn="$(basename "$f")"
+        log "Aplicando migration: $fn"
+        if mysql --defaults-extra-file="$cnf" "$DB_NAME" < "$f" >>"$LOG_FILE" 2>&1; then
+            db_scalar "$cnf" "INSERT INTO ${log_table}(sql_file_name) VALUES('${fn//\'/\'\'}');" \
+                || { err "Migration $fn aplicada, mas NAO registrada em ${log_table}."; rc=1; break; }
+        else
+            err "Falha na migration $fn. Demais pendentes NAO aplicadas; corrija e repita."
+            rc=1; break
         fi
     done
     rm -f "$cnf"; TMP_MYCNF=""
+    return "$rc"
 }
 
 #################################
