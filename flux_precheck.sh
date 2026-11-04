@@ -291,7 +291,7 @@ check_mysql() {
     info "Arvore atual: ${files_local} arquivo(s) .sql, ${unreg} nao registrado(s)."
     [ "$unreg" -eq 0 ] && ok "Historico cobre a arvore atual." \
         || warn "${unreg} migration(s) da arvore atual sem registro; avaliar antes do finalize."
-    info "Pendentes do repo novo so podem ser listadas apos o clone: --dry-run --phase finalize."
+    info "Pendentes do repo novo: clone temporario + --dry-run --phase finalize com FLUX_SOURCE_DIR apontando para ele (o dry-run nao clona)."
 }
 
 check_freeswitch() {
