@@ -239,8 +239,20 @@ check_apt() {
 
     if [ -n "$NEXT_CODENAME" ] && have curl; then
         local u c
+        if [ "$NEXT_CODENAME" = "bullseye" ]; then
+            for u in \
+                "http://archive.debian.org/debian/dists/bullseye/Release" \
+                "http://archive.debian.org/debian/dists/bullseye-updates/Release" \
+                "http://archive.debian.org/debian-security/dists/bullseye-security/Release"; do
+                c="$(http_code "$u")"
+                [ "$c" = "200" ] && ok "Acessivel: $u" || fail "Inacessivel (HTTP ${c}): $u"
+            done
+        else
+            u="http://deb.debian.org/debian/dists/${NEXT_CODENAME}/Release"
+            c="$(http_code "$u")"
+            [ "$c" = "200" ] && ok "Acessivel: $u" || fail "Inacessivel (HTTP ${c}): $u"
+        fi
         for u in \
-            "http://deb.debian.org/debian/dists/${NEXT_CODENAME}/Release" \
             "https://packages.sury.org/php/dists/${NEXT_CODENAME}/Release" \
             "http://repo.mysql.com/apt/debian/dists/${NEXT_CODENAME}/Release"; do
             c="$(http_code "$u")"

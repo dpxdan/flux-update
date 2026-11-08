@@ -263,8 +263,9 @@ apt_opts=(-o "Dpkg::Options::=--force-confold" -o "Dpkg::Options::=--force-confd
 ####  sources.list base  ########
 #################################
 
-# Detecta o mirror Debian em uso, ignorando hosts que nao servem suites
-# suportadas (archive.debian.org) e o host de seguranca.
+# Detecta o mirror Debian em uso, ignorando hosts de arquivo e o host de
+# seguranca. Buster e Bullseye sao direcionados ao arquivo Debian durante
+# seus respectivos saltos.
 detect_debian_mirror() {
     local m=""
     if [ -r /etc/apt/sources.list ]; then
@@ -294,15 +295,20 @@ rewrite_debian_sources() {
         return 1
     fi
 
-    if [ "$codename" = "buster" ]; then
+    if [ "$codename" = "buster" ] || [ "$codename" = "bullseye" ]; then
         mirror="${DEBIAN_MIRROR:-http://archive.debian.org/debian}"
         if [ "$SECURITY_MIRROR" = "http://security.debian.org/debian-security" ]; then
             security_mirror="http://archive.debian.org/debian-security"
         else
             security_mirror="$SECURITY_MIRROR"
         fi
-        security_suite="buster/updates"
-        updates_suite=""
+        if [ "$codename" = "buster" ]; then
+            security_suite="buster/updates"
+            updates_suite=""
+        else
+            security_suite="bullseye-security"
+            updates_suite="bullseye-updates"
+        fi
     else
         mirror="${DEBIAN_MIRROR:-$(detect_debian_mirror)}"
         security_mirror="$SECURITY_MIRROR"
@@ -394,19 +400,19 @@ rewrite_debian_sources() {
 apt_update_checked() {
     local out rc suite="${1:-$CURRENT_CODENAME}"
     if is_dry; then
-        if [ "$suite" = "buster" ]; then
+        if [ "$suite" = "buster" ] || [ "$suite" = "bullseye" ]; then
             log "[DRY-RUN] apt-get -o Acquire::Check-Valid-Until=false update"
         else
             log "[DRY-RUN] apt-get update"
         fi
         return 0
     fi
-    if [ "$suite" = "buster" ]; then
+    if [ "$suite" = "buster" ] || [ "$suite" = "bullseye" ]; then
         log "EXEC: apt-get -o Acquire::Check-Valid-Until=false update"
     else
         log "EXEC: apt-get update"
     fi
-    if [ "$suite" = "buster" ]; then
+    if [ "$suite" = "buster" ] || [ "$suite" = "bullseye" ]; then
         out="$(apt-get -o Acquire::Check-Valid-Until=false update 2>&1)"; rc=$?
     else
         out="$(apt-get update 2>&1)"; rc=$?

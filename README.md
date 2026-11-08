@@ -27,7 +27,7 @@ O Debian documenta o upgrade apenas entre releases consecutivas ([Buster → Bul
 3. Execute novamente o precheck e repita --stage 2 para atualizar Bullseye → Bookworm; reinicie.
 4. Execute --stage 3 para finalizar as fases FluxSBC.
 
-Como Buster está no arquivo histórico do Debian, o estágio 1 salva /etc/apt e configura as fontes Debian para archive.debian.org, incluindo a suite de segurança buster/updates. A verificação Valid-Until é desativada apenas no apt-get update enquanto o sistema ainda está em Buster. Se o apt-get update falhar por repositório de terceiros, corrija ou desative esse repositório antes de continuar.
+Como Buster e Bullseye estão no arquivo Debian, o script usa `archive.debian.org` ao preparar Buster e ao configurar Bullseye como destino do primeiro salto. Nesse salto, usa `bullseye`, `bullseye-updates` e `bullseye-security` arquivados. O precheck verifica essas três suites antes de continuar. A verificação `Valid-Until` é desativada somente nos `apt-get update` das suites arquivadas Buster e Bullseye; ao configurar Bookworm, o script volta aos mirrors Debian ativos. Se o `apt-get update` falhar por repositório de terceiros, corrija ou desative esse repositório antes de continuar.
 
 Em hosts Bullseye, mantenha o fluxo existente: precheck, --stage 1, reboot, precheck, --stage 2, reboot e --stage 3. O estágio 2 escolhe o próximo codename pelo SO detectado e não permite pular Buster diretamente para Bookworm.
 
