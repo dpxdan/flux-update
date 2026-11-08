@@ -53,6 +53,7 @@ NGINX_URL="${NGINX_URL:-}"
 PHP_VER="${PHP_VER:-7.3}"
 PHP_API="${PHP_API:-20180731}"
 TARGET_CODENAME="${TARGET_CODENAME:-bookworm}"
+NEXT_CODENAME=""
 GIT_URL_NEW="${GIT_URL_NEW:-https://github.com/Amax-Software/sbc}"
 GIT_BRANCH="${GIT_BRANCH:-master}"
 BACKUP_ROOT="${BACKUP_ROOT:-/var/backups/flux}"
@@ -117,10 +118,24 @@ check_system() {
     info "Kernel: $(uname -r) | Arch: ${arch} | Uptime: $(uptime -p 2>/dev/null || true)"
     info "IPs: $(hostname -I 2>/dev/null)"
 
+    if [ "$TARGET_CODENAME" != "bookworm" ]; then
+        fail "TARGET_CODENAME='${TARGET_CODENAME}' nao suportado; este fluxo termina em bookworm."
+    fi
     case "$codename" in
-        bullseye) ok "Origem Debian 11 (bullseye), alvo ${TARGET_CODENAME}." ;;
-        "$TARGET_CODENAME") warn "SO ja em ${TARGET_CODENAME}; estagios 1-2 serao no-op." ;;
-        *) fail "Codename '${codename}' nao suportado pelo script (esperado bullseye)." ;;
+        buster)
+            NEXT_CODENAME="bullseye"
+            ok "Origem Debian 10 (buster); proximo salto: ${NEXT_CODENAME}, depois ${TARGET_CODENAME}."
+            ;;
+        bullseye)
+            NEXT_CODENAME="$TARGET_CODENAME"
+            ok "Origem Debian 11 (bullseye); proximo salto: ${NEXT_CODENAME}."
+            warn "Suporte LTS do Bullseye terminou em 31/08/2026; mantenha esta etapa intermediaria pelo menor tempo possivel."
+            ;;
+        "$TARGET_CODENAME")
+            NEXT_CODENAME="$TARGET_CODENAME"
+            warn "SO ja em ${TARGET_CODENAME}; fases de upgrade do SO serao no-op."
+            ;;
+        *) fail "Codename '${codename}' nao suportado (esperado buster, bullseye ou ${TARGET_CODENAME})." ;;
     esac
 
     if [ "$arch" = "amd64" ]; then
@@ -159,12 +174,28 @@ check_system() {
 
 check_apt() {
     section "APT / repositorios"
+    local current_codename=""
+    if [ -r /etc/os-release ]; then
+        # shellcheck disable=SC1091
+        . /etc/os-release
+        current_codename="${VERSION_CODENAME:-}"
+    fi
     info "Linhas deb ativas:"
     grep -rhE '^[[:space:]]*deb ' /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null \
         | mask | sed 's/^/          /'
 
     if grep -rqsE 'archive\.debian\.org' /etc/apt/sources.list /etc/apt/sources.list.d/; then
-        warn "archive.debian.org em uso; o estagio 2 reescreve sources.list para deb.debian.org."
+        warn "archive.debian.org em uso; o estagio atual normaliza as fontes Debian para o proximo salto."
+    fi
+
+    if [ "$current_codename" = "buster" ] && have curl; then
+        local u c
+        for u in \
+            "http://archive.debian.org/debian/dists/buster/Release" \
+            "http://archive.debian.org/debian-security/dists/buster/updates/Release"; do
+            c="$(http_code "$u")"
+            [ "$c" = "200" ] && ok "Acessivel: $u" || fail "Inacessivel (HTTP ${c}): $u"
+        done
     fi
 
     local held
@@ -180,11 +211,13 @@ check_apt() {
         ok "dpkg --audit limpo."
     fi
 
-    # SignalWire (FreeSWITCH) - token valido para o alvo?
+    # SignalWire (FreeSWITCH) - token valido para o proximo salto?
     local sw_url auth
     sw_url="$(grep -rhoE 'https?://[^[:space:]]*signalwire[^[:space:]]*' /etc/apt/sources.list.d/ 2>/dev/null | head -1)"
     if [ -z "$sw_url" ]; then
         warn "Repo SignalWire nao encontrado em sources.list.d (FreeSWITCH via apt?)."
+    elif [ -z "$NEXT_CODENAME" ]; then
+        warn "Codename de destino nao definido; token SignalWire nao testado."
     else
         sw_url="${sw_url%/}/"
         info "Repo SignalWire: $(echo "$sw_url" | mask)"
@@ -195,21 +228,21 @@ check_apt() {
             warn "curl ausente; token SignalWire nao testado."
         else
             local c
-            c="$(http_code --netrc-file "$auth" "${sw_url}dists/${TARGET_CODENAME}/Release")"
+            c="$(http_code --netrc-file "$auth" "${sw_url}dists/${NEXT_CODENAME}/Release")"
             if [ "$c" = "200" ]; then
-                ok "Token SignalWire valido para ${TARGET_CODENAME} (HTTP 200, ${auth})."
+                ok "Token SignalWire valido para ${NEXT_CODENAME} (HTTP 200, ${auth})."
             else
-                fail "Token SignalWire falhou para ${TARGET_CODENAME} (HTTP ${c}); renovar o PAT antes do estagio 2."
+                fail "Token SignalWire falhou para ${NEXT_CODENAME} (HTTP ${c}); renovar o PAT antes do estagio 2."
             fi
         fi
     fi
 
-    if have curl; then
+    if [ -n "$NEXT_CODENAME" ] && have curl; then
         local u c
         for u in \
-            "http://deb.debian.org/debian/dists/${TARGET_CODENAME}/Release" \
-            "https://packages.sury.org/php/dists/${TARGET_CODENAME}/Release" \
-            "http://repo.mysql.com/apt/debian/dists/${TARGET_CODENAME}/Release"; do
+            "http://deb.debian.org/debian/dists/${NEXT_CODENAME}/Release" \
+            "https://packages.sury.org/php/dists/${NEXT_CODENAME}/Release" \
+            "http://repo.mysql.com/apt/debian/dists/${NEXT_CODENAME}/Release"; do
             c="$(http_code "$u")"
             [ "$c" = "200" ] && ok "Acessivel: $u" || fail "Inacessivel (HTTP ${c}): $u"
         done

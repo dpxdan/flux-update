@@ -1,6 +1,6 @@
 #!/bin/bash
 ###############################################################################
-# FluxSBC - Upgrade Debian 11 (Bullseye) -> Debian 12 (Bookworm)
+# FluxSBC - Upgrade Debian 10 (Buster) ou 11 (Bullseye) -> Debian 12 (Bookworm)
 #
 # Automatiza o runbook de upgrade preservando PHP 7.3 (CodeIgniter 2),
 # recompilando modulos .so customizados e reconfigurando ODBC/Lua/Git.
@@ -17,10 +17,10 @@
 #   --skip-migrations  Nao roda migrations de banco na finalizacao.
 #   --force         Ignora o registro de estagios ja concluidos.
 #
-# Sequencia recomendada (2 reboots):
-#   1) ./flux_upgrade_debian12.sh --stage 1   # prepara Bullseye  -> REBOOT
-#   2) ./flux_upgrade_debian12.sh --stage 2   # migra + upgrade    -> REBOOT
-#   3) ./flux_upgrade_debian12.sh --stage 3   # legacy/PHP/ODBC/modulos/Git/smoke
+# Sequencia recomendada:
+#   Bullseye: --stage 1 -> REBOOT -> --stage 2 -> REBOOT -> --stage 3
+#   Buster:   --stage 1 -> REBOOT -> --stage 2 (Bullseye) -> REBOOT
+#             -> --stage 2 (Bookworm) -> REBOOT -> --stage 3
 #
 # Estagio 3 (ordem): legacy -> php -> odbc -> modules -> finalize -> smoke.
 # legacy = libssl1.1 (compat ionCube 7.3) + OpenSSL legacy provider + Java 11.
@@ -68,6 +68,8 @@ NGINX_URL="${NGINX_URL:-localhost}"
 
 # Alvo do upgrade
 TARGET_CODENAME="${TARGET_CODENAME:-bookworm}"
+INTERMEDIATE_CODENAME="bullseye"
+TRANSITION_TARGET=""
 
 # Reescrita do /etc/apt/sources.list (evita heranca de mirrors invalidos,
 # como archive.debian.org apontando para uma suite ainda suportada).
@@ -208,6 +210,22 @@ need_cmd() { command -v "$1" >/dev/null 2>&1 || die "comando obrigatorio ausente
 state_done()  { grep -qx "$1" "$STATE_FILE" 2>/dev/null; }
 state_mark()  { is_dry && return 0; mkdir -p "$(dirname "$STATE_FILE")"; echo "$1" >> "$STATE_FILE"; }
 
+resolve_transition_target() {
+    case "$CURRENT_CODENAME" in
+        buster)   TRANSITION_TARGET="$INTERMEDIATE_CODENAME" ;;
+        bullseye) TRANSITION_TARGET="$TARGET_CODENAME" ;;
+        "$TARGET_CODENAME") TRANSITION_TARGET="$TARGET_CODENAME" ;;
+        *)
+            err "Origem '${CURRENT_CODENAME}' nao suportada; esperado buster, bullseye ou ${TARGET_CODENAME}."
+            return 1
+            ;;
+    esac
+    if [ "$TARGET_CODENAME" != "bookworm" ]; then
+        err "TARGET_CODENAME='${TARGET_CODENAME}' nao suportado; este fluxo termina em bookworm."
+        return 1
+    fi
+}
+
 cleanup() { [ -n "$TMP_MYCNF" ] && [ -f "$TMP_MYCNF" ] && rm -f "$TMP_MYCNF"; }
 trap cleanup EXIT INT TERM
 
@@ -269,14 +287,32 @@ detect_debian_mirror() {
 rewrite_debian_sources() {
     local codename="$1"
     local sl="/etc/apt/sources.list"
-    local mirror src_enabled extras
+    local mirror security_mirror security_suite updates_suite components src_enabled extras
 
     if [ -z "$codename" ]; then
         err "rewrite_debian_sources: codename indeterminado; sources.list NAO alterado."
         return 1
     fi
 
-    mirror="${DEBIAN_MIRROR:-$(detect_debian_mirror)}"
+    if [ "$codename" = "buster" ]; then
+        mirror="${DEBIAN_MIRROR:-http://archive.debian.org/debian}"
+        if [ "$SECURITY_MIRROR" = "http://security.debian.org/debian-security" ]; then
+            security_mirror="http://archive.debian.org/debian-security"
+        else
+            security_mirror="$SECURITY_MIRROR"
+        fi
+        security_suite="buster/updates"
+        updates_suite=""
+    else
+        mirror="${DEBIAN_MIRROR:-$(detect_debian_mirror)}"
+        security_mirror="$SECURITY_MIRROR"
+        security_suite="${codename}-security"
+        updates_suite="${codename}-updates"
+    fi
+    components="$DEBIAN_COMPONENTS"
+    if [ "$codename" != "bookworm" ]; then
+        components="$(printf '%s\n' "$components" | sed -E 's/(^|[[:space:]])non-free-firmware([[:space:]]|$)/ /g; s/[[:space:]]+/ /g; s/^ | $//g')"
+    fi
 
     # deb-src: preserva o comportamento atual quando ENABLE_DEB_SRC=auto
     case "$ENABLE_DEB_SRC" in
@@ -298,35 +334,54 @@ rewrite_debian_sources() {
                       }' "$sl")
     fi
 
-    log "Reescrevendo ${sl} | mirror=${mirror} | suite=${codename} | deb-src=${src_enabled}"
+    log "Reescrevendo ${sl} | mirror=${mirror} | suite=${codename} | components=${components} | deb-src=${src_enabled}"
     if is_dry; then
-        log "[DRY-RUN] gravar ${sl} com ${codename}, ${codename}-updates e ${codename}-security"
+        if [ -n "$updates_suite" ]; then
+            log "[DRY-RUN] gravar ${sl} com ${codename}, ${updates_suite} e ${security_suite}"
+        else
+            log "[DRY-RUN] gravar ${sl} com ${codename} e ${security_suite}"
+        fi
         [ -n "$extras" ] && log "[DRY-RUN] preservar $(printf '%s' "$extras" | wc -l) linha(s) de terceiros"
         return 0
     fi
 
-    cp -a "$sl" "${sl}.bak_${TIMESTAMP}" 2>/dev/null || true
+    if [ -e "$sl" ]; then
+        cp -a "$sl" "${sl}.bak_${TIMESTAMP}" 2>/dev/null || {
+            err "Falha ao salvar backup de ${sl}; fontes APT nao alteradas."
+            return 1
+        }
+    fi
 
-    {
+    if ! {
         echo "# Gerado por flux_upgrade_debian12.sh em $(date '+%Y-%m-%d %H:%M:%S')"
         echo "# Backup do arquivo anterior: ${sl}.bak_${TIMESTAMP}"
         echo
-        echo "deb ${mirror} ${codename} ${DEBIAN_COMPONENTS}"
-        echo "deb ${mirror} ${codename}-updates ${DEBIAN_COMPONENTS}"
-        echo "deb ${SECURITY_MIRROR} ${codename}-security ${DEBIAN_COMPONENTS}"
+        echo "deb ${mirror} ${codename} ${components}"
+        if [ -n "$updates_suite" ]; then
+            echo "deb ${mirror} ${updates_suite} ${components}"
+        fi
+        echo "deb ${security_mirror} ${security_suite} ${components}"
         if [ "$src_enabled" = "true" ]; then
             echo
-            echo "deb-src ${mirror} ${codename} ${DEBIAN_COMPONENTS}"
-            echo "deb-src ${mirror} ${codename}-updates ${DEBIAN_COMPONENTS}"
-            echo "deb-src ${SECURITY_MIRROR} ${codename}-security ${DEBIAN_COMPONENTS}"
+            echo "deb-src ${mirror} ${codename} ${components}"
+            if [ -n "$updates_suite" ]; then
+                echo "deb-src ${mirror} ${updates_suite} ${components}"
+            fi
+            echo "deb-src ${security_mirror} ${security_suite} ${components}"
         fi
         if [ -n "$extras" ]; then
             echo
             echo "# Linhas de terceiros preservadas do arquivo anterior:"
             printf '%s\n' "$extras"
         fi
-    } > "$sl"
-    chmod 0644 "$sl"
+    } > "$sl"; then
+        err "Falha ao gravar ${sl} para suite ${codename}."
+        return 1
+    fi
+    chmod 0644 "$sl" || {
+        err "Falha ao ajustar permissoes de ${sl}."
+        return 1
+    }
 
     log "sources.list reescrito. Conteudo:"
     run_sh "grep -vE '^[[:space:]]*(#|$)' '$sl' || true"
@@ -337,10 +392,25 @@ rewrite_debian_sources() {
 # apt-get update com diagnostico: em caso de falha, mostra as linhas Err/W
 # para identificar qual repositorio quebrou.
 apt_update_checked() {
-    if is_dry; then log "[DRY-RUN] apt-get update"; return 0; fi
-    log "EXEC: apt-get update"
-    local out rc
-    out="$(apt-get update 2>&1)"; rc=$?
+    local out rc suite="${1:-$CURRENT_CODENAME}"
+    if is_dry; then
+        if [ "$suite" = "buster" ]; then
+            log "[DRY-RUN] apt-get -o Acquire::Check-Valid-Until=false update"
+        else
+            log "[DRY-RUN] apt-get update"
+        fi
+        return 0
+    fi
+    if [ "$suite" = "buster" ]; then
+        log "EXEC: apt-get -o Acquire::Check-Valid-Until=false update"
+    else
+        log "EXEC: apt-get update"
+    fi
+    if [ "$suite" = "buster" ]; then
+        out="$(apt-get -o Acquire::Check-Valid-Until=false update 2>&1)"; rc=$?
+    else
+        out="$(apt-get update 2>&1)"; rc=$?
+    fi
     printf '%s\n' "$out" >> "$LOG_FILE"
     if [ "$rc" -ne 0 ]; then
         err "apt-get update falhou (rc=${rc}). Repositorios com problema:"
@@ -479,9 +549,12 @@ phase_check() {
     need_cmd apt-get; need_cmd dpkg; need_cmd tar; need_cmd gzip
 
     detect_os
+    resolve_transition_target || return 1
 
     if [ "$CURRENT_CODENAME" = "$TARGET_CODENAME" ]; then
         warn "SO ja esta em ${TARGET_CODENAME}. As fases de OS serao no-op."
+    elif [ "$CURRENT_CODENAME" = "buster" ]; then
+        log "Origem Buster: o primeiro salto sera para ${INTERMEDIATE_CODENAME}; nao sera feito upgrade direto para Bookworm."
     fi
 
     # Snapshot e backup: confirmacao explicita (bloqueante)
@@ -510,23 +583,36 @@ phase_check() {
 }
 
 #################################
-####  FASE: preparar Bullseye ###
+####  FASE: preparar release atual ###
 #################################
 phase_prepare() {
     # detect_os aqui torna a fase segura quando executada isoladamente
     # (--phase prepare), evitando codename vazio em fix_third_party_repos.
     [ -n "$CURRENT_CODENAME" ] || detect_os
     log "=== FASE prepare: atualizar ${CURRENT_CODENAME} por completo ==="
+    resolve_transition_target || return 1
     if [ "$CURRENT_CODENAME" = "$TARGET_CODENAME" ]; then
         log "Ja em ${TARGET_CODENAME}; pulando prepare."; return 0
     fi
     export DEBIAN_FRONTEND=noninteractive
-    fix_third_party_repos "$CURRENT_CODENAME"
-    apt_update_checked || return 1
-    run apt-get -y upgrade "${apt_opts[@]}"
-    run apt-get -y full-upgrade "${apt_opts[@]}"
-    run apt-get -y --purge autoremove
-    run apt-get -y autoclean
+    # Em Buster, preserve as fontes de terceiros atuais durante a preparacao.
+    # Elas serao migradas para Bullseye junto com as fontes Debian na fase sources.
+    if [ "$CURRENT_CODENAME" != "buster" ]; then
+        fix_third_party_repos "$CURRENT_CODENAME" || return 1
+    else
+        if [ "$REWRITE_SOURCES_LIST" = "true" ]; then
+            log "Preparando fontes arquivadas do Buster em archive.debian.org."
+            run_sh "cp -a /etc/apt /etc/apt.bak_${TIMESTAMP}" || return $?
+            rewrite_debian_sources "buster" || return 1
+        else
+            warn "REWRITE_SOURCES_LIST=false: confirme que as fontes atuais do Buster apontam para archive.debian.org."
+        fi
+    fi
+    apt_update_checked "$CURRENT_CODENAME" || return 1
+    run apt-get -y upgrade "${apt_opts[@]}" || return $?
+    run apt-get -y full-upgrade "${apt_opts[@]}" || return $?
+    run apt-get -y --purge autoremove || return $?
+    run apt-get -y autoclean || return $?
     # Sinaliza pacotes quebrados/held
     run_sh "dpkg --audit || true"
     run_sh "apt-mark showhold || true"
@@ -537,64 +623,76 @@ phase_prepare() {
 ####  FASE: migrar sources  #####
 #################################
 phase_sources() {
-    log "=== FASE sources: migrar APT ${CURRENT_CODENAME} -> ${TARGET_CODENAME} ==="
     detect_os
+    resolve_transition_target || return 1
+    log "=== FASE sources: migrar APT ${CURRENT_CODENAME} -> ${TRANSITION_TARGET} ==="
     if [ "$CURRENT_CODENAME" = "$TARGET_CODENAME" ]; then
         log "Sources ja em ${TARGET_CODENAME}; pulando."; return 0
     fi
-    local src_old="$CURRENT_CODENAME"
+    local src_old="$CURRENT_CODENAME" grep_rc
 
     # Backup dos sources antes de editar
-    run_sh "cp -a /etc/apt /etc/apt.bak_${TIMESTAMP}"
+    run_sh "cp -a /etc/apt /etc/apt.bak_${TIMESTAMP}" || return $?
 
     # sources.list base: REESCRITA COMPLETA (nao herda mirror invalido, como
     # archive.debian.org apontando para suite ainda suportada).
     if [ "$REWRITE_SOURCES_LIST" = "true" ]; then
-        rewrite_debian_sources "$TARGET_CODENAME" || return 1
+        rewrite_debian_sources "$TRANSITION_TARGET" || return 1
     else
         warn "REWRITE_SOURCES_LIST=false: aplicando apenas substituicao de codename."
-        run_sh "sed -i 's/${src_old}/${TARGET_CODENAME}/g' /etc/apt/sources.list 2>/dev/null || true"
+        run_sh "sed -i 's/${src_old}/${TRANSITION_TARGET}/g' /etc/apt/sources.list 2>/dev/null" || return $?
     fi
 
     # Demais listas (SignalWire etc.): apenas troca de codename.
     # sury e MySQL sao reescritos adiante por fix_third_party_repos.
     run_sh "grep -rlZ '${src_old}' /etc/apt/sources.list.d/ 2>/dev/null \
-        | xargs -0 -r sed -i 's/${src_old}/${TARGET_CODENAME}/g'"
+        | xargs -0 -r sed -i 's/${src_old}/${TRANSITION_TARGET}/g'" || return $?
 
-    run_sh "sed -i 's#${TARGET_CODENAME}/updates#${TARGET_CODENAME}-security#g' \
-        /etc/apt/sources.list.d/*.list 2>/dev/null || true"
+    run_sh "grep -rlZ '${TRANSITION_TARGET}/updates' /etc/apt/sources.list.d/ 2>/dev/null \
+        | xargs -0 -r sed -i 's#${TRANSITION_TARGET}/updates#${TRANSITION_TARGET}-security#g'" || return $?
 
-    run_sh "grep -rlZ 'non-free' /etc/apt/sources.list.d/ 2>/dev/null \
-        | xargs -0 -r sed -i -E '/non-free-firmware/! s/(non-free)([[:space:]]|\$)/\\1 non-free-firmware\\2/' || true"
+    if [ "$TRANSITION_TARGET" = "bookworm" ]; then
+        if [ -d /etc/apt/sources.list.d/ ]; then
+            if grep -rqs 'non-free' /etc/apt/sources.list.d/; then
+                run_sh "set -o pipefail
+                    grep -rlZ 'non-free' /etc/apt/sources.list.d/ 2>/dev/null \
+                    | xargs -0 -r sed -i -E '/non-free-firmware/! s/(non-free)([[:space:]]|\$)/\\1 non-free-firmware\\2/'" || return $?
+            else
+                grep_rc=$?
+                [ "$grep_rc" -eq 1 ] || return "$grep_rc"
+            fi
+        fi
+    fi
 
-    log "Sources migrados. Repos afetados incluem SignalWire, ondrej/php (sury) e Debian base."
+    log "Sources migrados para ${TRANSITION_TARGET}. Repos afetados incluem SignalWire, ondrej/php (sury) e Debian base."
     # Recria/normaliza sury e MySQL ja no codename alvo (cobre listas removidas
     # manualmente e chaves expiradas antes do apt update).
-    fix_third_party_repos "$TARGET_CODENAME"
-    run_sh "grep -rhE '^[[:space:]]*deb ' /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null || true"
-    apt_update_checked || return 1
+    fix_third_party_repos "$TRANSITION_TARGET" || return 1
+    run_sh "grep -rhE '^[[:space:]]*deb ' /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null || true" || return $?
+    apt_update_checked "$TRANSITION_TARGET" || return 1
 }
 
 #################################
 ####  FASE: upgrade OS  #########
 #################################
 phase_upgrade() {
-    log "=== FASE upgrade: dois passes para ${TARGET_CODENAME} ==="
     detect_os
+    resolve_transition_target || return 1
+    log "=== FASE upgrade: ${CURRENT_CODENAME} -> ${TRANSITION_TARGET} ==="
     if [ "$CURRENT_CODENAME" = "$TARGET_CODENAME" ]; then
         log "Ja em ${TARGET_CODENAME}; pulando upgrade."; return 0
     fi
     export DEBIAN_FRONTEND=noninteractive
-    confirm "Iniciar full-upgrade para ${TARGET_CODENAME}? (operacao demorada e irreversivel sem snapshot)" \
+    confirm "Iniciar full-upgrade para ${TRANSITION_TARGET}? (operacao demorada e irreversivel sem snapshot)" \
         || die "Upgrade cancelado pelo operador." 6
     log "Parando servicos do FluxSBC antes do upgrade (janela de manutencao)..."
     run_sh "systemctl stop freeswitch php${PHP_VER}-fpm nginx event_guard json_cdr 2>/dev/null || true"
-    apt_update_checked || return 1
-    run apt-get -y upgrade --without-new-pkgs "${apt_opts[@]}"
-    run apt-get -y full-upgrade "${apt_opts[@]}"
-    run apt-get -y --purge autoremove
+    apt_update_checked "$TRANSITION_TARGET" || return 1
+    run apt-get -y upgrade --without-new-pkgs "${apt_opts[@]}" || return $?
+    run apt-get -y full-upgrade "${apt_opts[@]}" || return $?
+    run apt-get -y --purge autoremove || return $?
     run_sh "dpkg --audit || true"
-    log "Upgrade concluido. REBOOT obrigatorio antes do estagio 3."
+    log "Upgrade para ${TRANSITION_TARGET} concluido. REBOOT obrigatorio antes de repetir --stage 2 ou executar --stage 3."
 }
 
 #################################
@@ -689,14 +787,20 @@ install_java11() {
     [ "$jv" = "11" ] && { log "Java 11 ja ativo."; return 0; }
     log "Instalando Java 11 (Temurin/Adoptium)..."
     if is_dry; then log "[DRY-RUN] adicionar repo Adoptium e instalar temurin-11-jdk"; return 0; fi
-    apt-get install -y wget gnupg >>"$LOG_FILE" 2>&1
+    if ! apt-get install -y wget gnupg >>"$LOG_FILE" 2>&1; then
+        warn "Falha ao instalar wget/gnupg para configurar o repo Adoptium."
+        return 1
+    fi
     install -d -m 0755 /etc/apt/keyrings
     if wget -qO- https://packages.adoptium.net/artifactory/api/gpg/key/public \
             | gpg --dearmor > /etc/apt/keyrings/adoptium.gpg 2>>"$LOG_FILE"; then
         chmod 0644 /etc/apt/keyrings/adoptium.gpg
         echo "deb [signed-by=/etc/apt/keyrings/adoptium.gpg] https://packages.adoptium.net/artifactory/deb ${TARGET_CODENAME} main" \
             > /etc/apt/sources.list.d/adoptium.list
-        apt-get update -y >>"$LOG_FILE" 2>&1
+        if ! apt-get update >>"$LOG_FILE" 2>&1; then
+            warn "apt-get update falhou apos adicionar o repo Adoptium."
+            return 1
+        fi
         if apt-get install -y temurin-11-jdk >>"$LOG_FILE" 2>&1; then
             local jbin
             jbin=$(update-alternatives --list java 2>/dev/null | grep -E 'temurin-11|java-11' | head -1)
@@ -704,6 +808,7 @@ install_java11() {
             log "Java 11 instalado."
         else
             warn "Falha ao instalar temurin-11-jdk."
+            return 1
         fi
     else
         warn "Falha ao obter chave GPG do Adoptium; Java 11 nao instalado."
@@ -738,7 +843,7 @@ phase_php() {
     local pkgs="php${PHP_VER} php${PHP_VER}-common php${PHP_VER}-fpm php${PHP_VER}-mysql \
 php${PHP_VER}-cli php${PHP_VER}-readline php${PHP_VER}-xml php${PHP_VER}-curl php${PHP_VER}-gd \
 php${PHP_VER}-mbstring php${PHP_VER}-opcache php${PHP_VER}-imap php${PHP_VER}-geoip php${PHP_VER}-imagick"
-    run_sh "apt-get install -y ${apt_opts[*]} ${pkgs}"
+    run_sh "apt-get install -y ${apt_opts[*]} ${pkgs}" || return $?
 
     # ionCube loader
     if [ -f "$IONCUBE_SO" ]; then
@@ -794,7 +899,7 @@ apply_php_fpm_override() {
 phase_odbc() {
     log "=== FASE odbc: verificar unixODBC + driver MySQL ==="
     export DEBIAN_FRONTEND=noninteractive
-    run_sh "apt-get install -y ${apt_opts[*]} unixodbc unixodbc-dev odbcinst"
+    run_sh "apt-get install -y ${apt_opts[*]} unixodbc unixodbc-dev odbcinst" || return $?
 
     run mkdir -p "$ODBC_DRIVER_DIR"
     # Reinstala driver libmyodbc8 do pacote misc do FluxSBC, se ausente
@@ -825,7 +930,7 @@ phase_modules() {
     [ -d "$FS_MOD_DIR" ] || { warn "Dir de modulos ${FS_MOD_DIR} ausente; pulando."; return 0; }
     export DEBIAN_FRONTEND=noninteractive
     run_sh "apt-get install -y ${apt_opts[*]} git build-essential cmake automake autoconf \
-libtool pkg-config libssl-dev libncurses5-dev libfreeswitch-dev"
+libtool pkg-config libssl-dev libncurses5-dev libfreeswitch-dev" || return $?
 
     if [ ! -e /usr/include/freeswitch/switch.h ]; then
         warn "Headers do FreeSWITCH (libfreeswitch-dev) nao encontrados. Verifique o repo SignalWire."
@@ -1146,8 +1251,15 @@ do_rollback() {
 #################################
 run_phase() {
     local name="$1"
-    if [ "$FORCE" != "true" ] && state_done "$name"; then
-        log "Fase '${name}' ja concluida (use --force para repetir). Pulando."
+    local state_key="${2:-$name}" legacy_key="${3:-}"
+    if [ "$#" -lt 2 ] && { [ "$name" = "sources" ] || [ "$name" = "upgrade" ]; }; then
+        detect_os
+        resolve_transition_target || return 1
+        state_key="${name}-${TRANSITION_TARGET}"
+        [ "$TRANSITION_TARGET" = "$TARGET_CODENAME" ] && legacy_key="$name"
+    fi
+    if [ "$FORCE" != "true" ] && { state_done "$state_key" || { [ -n "$legacy_key" ] && state_done "$legacy_key"; }; }; then
+        log "Fase '${state_key}' ja concluida (use --force para repetir). Pulando."
         return 0
     fi
     case "$name" in
@@ -1164,7 +1276,7 @@ run_phase() {
         *) die "fase desconhecida: $name" ;;
     esac
     local rc=$?
-    [ "$rc" -eq 0 ] && state_mark "$name"
+    [ "$rc" -eq 0 ] && state_mark "$state_key"
     return "$rc"
 }
 
@@ -1172,10 +1284,45 @@ run_stage() {
     case "$1" in
         1) for p in check prepare; do run_phase "$p" || die "estagio 1 abortado."; done
            log "ESTAGIO 1 OK. REBOOTE e execute: $0 --stage 2" ;;
-        2) for p in check sources upgrade; do run_phase "$p" || die "estagio 2 abortado."; done
-           log "ESTAGIO 2 OK. REBOOTE e execute: $0 --stage 3" ;;
-        3) for p in legacy php odbc modules finalize smoke; do run_phase "$p" || warn "fase '$p' com falha; revise o log."; done
-           log "ESTAGIO 3 concluido. Revise o smoke test acima." ;;
+        2)
+           detect_os
+           resolve_transition_target || die "origem/suite nao suportada."
+           if [ "$CURRENT_CODENAME" = "bullseye" ]; then
+               if state_done "sources-bullseye" || state_done "upgrade-bullseye"; then
+                   run_phase check "check-${CURRENT_CODENAME}" || die "estagio 2 abortado."
+               else
+                   run_phase check "check-${CURRENT_CODENAME}" check || die "estagio 2 abortado."
+               fi
+           else
+               run_phase check "check-${CURRENT_CODENAME}" || die "estagio 2 abortado."
+           fi
+           if [ "$TRANSITION_TARGET" = "$TARGET_CODENAME" ]; then
+               for p in sources upgrade; do
+                   run_phase "$p" "${p}-${TRANSITION_TARGET}" "$p" || die "estagio 2 abortado."
+               done
+           else
+               for p in sources upgrade; do
+                   run_phase "$p" "${p}-${TRANSITION_TARGET}" || die "estagio 2 abortado."
+               done
+           fi
+           if [ "$TRANSITION_TARGET" = "$INTERMEDIATE_CODENAME" ]; then
+               warn "Bullseye e uma etapa intermediaria e seu suporte LTS terminou em 31/08/2026."
+               log "ESTAGIO BUSTER -> BULLSEYE OK. REBOOTE, execute novamente o precheck e repita: $0 --stage 2"
+           else
+               log "ESTAGIO -> ${TRANSITION_TARGET} OK. REBOOTE e execute: $0 --stage 3"
+           fi
+           ;;
+        3)
+           detect_os
+           [ "$CURRENT_CODENAME" = "$TARGET_CODENAME" ] || die "estagio 3 requer ${TARGET_CODENAME}; SO atual: ${CURRENT_CODENAME}."
+           local stage_rc=0
+           for p in legacy php odbc modules finalize smoke; do
+               run_phase "$p" || { warn "fase '$p' com falha; revise o log."; stage_rc=1; }
+           done
+           [ "$stage_rc" -eq 0 ] && log "ESTAGIO 3 concluido. Revise o smoke test acima." \
+               || err "ESTAGIO 3 terminou com falhas; fases afetadas nao foram marcadas como concluidas."
+           return "$stage_rc"
+           ;;
         *) die "estagio invalido: $1 (use 1, 2 ou 3)" ;;
     esac
 }
@@ -1260,7 +1407,8 @@ main_menu() {
     while true; do
         menu_status
         echo "  1) Estagio 1 - preparar (check + prepare)      -> depois REBOOT"
-        echo "  2) Estagio 2 - migrar sources + upgrade do SO  -> depois REBOOT"
+        echo "  2) Estagio 2 - proximo salto APT + upgrade     -> depois REBOOT"
+        echo "     Em Buster, execute o estagio 2 novamente apos o primeiro reboot."
         echo "  3) Estagio 3 - legacy/PHP/ODBC/modulos/Git/smoke"
         echo "  4) Executar uma fase individual"
         echo "  5) Alternar DRY-RUN"
@@ -1344,6 +1492,6 @@ if [ -t 0 ] && [ -t 1 ] && [ "$ASSUME_YES" != "true" ]; then
 fi
 
 log "Nenhum --stage/--phase informado (execucao nao interativa)."
-log "Sequencia: --stage 1 (reboot) -> --stage 2 (reboot) -> --stage 3"
+log "Sequencia: --stage 1 (reboot) -> --stage 2 (Buster pode exigir repeticao apos reboot) -> --stage 3"
 log "Simulacao: adicione --dry-run a qualquer chamada."
 exit 0

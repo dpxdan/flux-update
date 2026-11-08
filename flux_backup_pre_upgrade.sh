@@ -1,8 +1,8 @@
 #!/bin/bash
 ###############################################################################
-# FluxSBC - Backup pre-upgrade Debian 11 -> Debian 12
+# FluxSBC - Backup pre-upgrade Debian 10/11 -> Debian 12
 #
-# Fase 3 do runbook: backup local estruturado com validacao.
+# Backup local estruturado com validacao para a camada FluxSBC.
 # Diretorios/arquivos derivados de flux_install.sh (FluxSBC 6.3).
 #
 # Uso:

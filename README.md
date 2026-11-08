@@ -2,7 +2,7 @@
 
 Descrição
 --------
-Este documento explica detalhadamente todas as opções de configuração definidas no arquivo `config.example.conf` do repositório `flux-update`. O script principal (`flux_upgrade_debian12.sh`) carrega um arquivo de configuração por servidor (passado via `--config=FILE`) para sobrepor valores padrão e ajustar o comportamento do upgrade do FluxSBC de Debian 11 → Debian 12.
+Este documento explica detalhadamente todas as opções de configuração definidas no arquivo `config.example.conf` do repositório `flux-update`. O script principal (`flux_upgrade_debian12.sh`) carrega um arquivo de configuração por servidor (passado via `--config=FILE`) para sobrepor valores padrão e ajustar o comportamento do upgrade do FluxSBC de Debian 10 → 12, passando obrigatoriamente por Debian 11, ou de Debian 11 → 12.
 
 Aviso de segurança
 ------------------
@@ -17,6 +17,21 @@ Como usar o arquivo de config
 2. Edite `config_<label>.conf` com valores apropriados para o servidor.
 3. Execute o script passando o arquivo:
    ./flux_upgrade_debian12.sh --config=config_<label>.conf --stage 1
+
+Sequência do upgrade
+--------------------
+O Debian documenta o upgrade apenas entre releases consecutivas ([Buster → Bullseye](https://www.debian.org/releases/bullseye/amd64/release-notes/), [Bullseye → Bookworm](https://www.debian.org/releases/bookworm/amd64/release-notes/)). Em hosts Buster, faça dois saltos:
+
+1. Execute o precheck e --stage 1; reinicie.
+2. Execute novamente o precheck e --stage 2 para atualizar Buster → Bullseye; reinicie.
+3. Execute novamente o precheck e repita --stage 2 para atualizar Bullseye → Bookworm; reinicie.
+4. Execute --stage 3 para finalizar as fases FluxSBC.
+
+Como Buster está no arquivo histórico do Debian, o estágio 1 salva /etc/apt e configura as fontes Debian para archive.debian.org, incluindo a suite de segurança buster/updates. A verificação Valid-Until é desativada apenas no apt-get update enquanto o sistema ainda está em Buster. Se o apt-get update falhar por repositório de terceiros, corrija ou desative esse repositório antes de continuar.
+
+Em hosts Bullseye, mantenha o fluxo existente: precheck, --stage 1, reboot, precheck, --stage 2, reboot e --stage 3. O estágio 2 escolhe o próximo codename pelo SO detectado e não permite pular Buster diretamente para Bookworm.
+
+O suporte LTS do Bullseye terminou em 31/08/2026. Trate Bullseye somente como etapa intermediária e continue para Bookworm após o reboot e o precheck.
 
 Variáveis extraídas de config.example.conf
 ------------------------------------------
@@ -57,7 +72,7 @@ A seguir, cada variável do template com explicação, valor padrão no template
   - Valor padrão no template: "bookworm"
   - Descrição: Codename Debian de destino do upgrade.
   - Exemplo: TARGET_CODENAME="bookworm"
-  - Observação: normalmente manter como "bookworm" para migrar Bullseye → Bookworm; altere apenas se planejar outra suite.
+  - Observação: manter como "bookworm". Para Buster, o script usa Bullseye como etapa intermediária automaticamente.
 
 - NGINX_URL
   - Valor padrão no template: "<fqdn.exemplo.com.br>"
@@ -148,7 +163,7 @@ Além das variáveis do template, o script suporta/usa outras variáveis (com va
 
 Pré-check (somente leitura)
 ---------------------------
-`flux_precheck.sh` coleta, sem alterar o sistema, os dados que decidem se o upgrade pode rodar: SO/arquitetura/disco, repositórios APT (token SignalWire, sury, MySQL), MySQL e `sql_migration_history`, FreeSWITCH e módulos fora do dpkg, PHP/ionCube, ODBC, nginx/TLS, Git em `FLUX_SOURCE_DIR` (inclui acesso ao repositório novo), `STATE_FILE` e backups.
+`flux_precheck.sh` coleta, sem alterar o sistema, os dados que decidem se o próximo salto pode rodar: SO/arquitetura/disco, repositórios APT para o codename seguinte (token SignalWire, sury, MySQL), MySQL e `sql_migration_history`, FreeSWITCH e módulos fora do dpkg, PHP/ionCube, ODBC, nginx/TLS, Git em `FLUX_SOURCE_DIR` (inclui acesso ao repositório novo), `STATE_FILE` e backups. Em Buster, o primeiro precheck verifica Bullseye; após o primeiro reboot, execute-o novamente para verificar Bookworm.
 ```bash
 sudo ./flux_precheck.sh --config=config_<label>.conf | tee /root/precheck_<label>.txt
 ```
@@ -191,6 +206,9 @@ Execução segura (exemplo com senha do DB via variável de ambiente)
 ```bash
 # Dry-run do estagio 1
 sudo ./flux_upgrade_debian12.sh --config=config_gvn.conf --dry-run --stage 1
+
+# Em Buster: apos reiniciar, --stage 2 leva a Bullseye; reinicie e repita
+# --stage 2 para chegar a Bookworm. Execute o precheck antes de cada salto.
 
 # Execução real do estagio 3 com senha fornecida via ambiente (não gravar em arquivo)
 export FLUX_DB_PASS='SENHA_AQUI'
