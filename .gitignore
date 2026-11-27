@@ -22,3 +22,7 @@ config_*.conf
 
 ### Saidas do flux_precheck.sh (dados do cliente)
 precheck_*.txt
+
+### Dados por ambiente/cliente (nao versionar)
+ambientes/
+CLAUDE.local.md
