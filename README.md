@@ -176,6 +176,23 @@ Migrations (fase finalize)
 - Pede confirmação com a contagem e para na primeira migration com falha.
 - Falha nas migrations deixa a fase `finalize` sem marcar como concluída; repetir com `--phase finalize --force`.
 
+Ferramentas (fase tools)
+------------------------
+Roda no `--stage 3` depois do `finalize`, porque usa os arquivos de `config/` do repositório novo (`FLUX_CONFIG_SRC`, padrão `${FLUX_SOURCE_DIR}/config`). Instala em hosts antigos o que o `flux_install.sh` já configura em instalações novas:
+
+- fail2ban, geoip-bin e geoip-database (só os pacotes ausentes); `jail.local` criado a partir de `jail.conf` só quando não existe; filtros `sip-auth-fail` e `sip-auth-ip` e o jail `event_guard.conf` do Event Guard. Valida com `fail2ban-client --test`, recarrega e confere os dois jails.
+- logrotate: arquivos de `config/logrotate.d/` e limites do rsyslog (`size 30M`, `rotate 5`). Valida com `logrotate -d`, sem forçar rotação.
+- sudoers.d: arquivos de `SUDOERS_FILES` (padrão `fluxsbc-event-guard` e `fluxsbc-translations`), com `visudo -c` antes e depois de instalar, dono `root:root` e modo `0440`.
+
+Regras:
+
+- Arquivo igual ao do repositório não é tocado. Arquivo diferente é copiado para `TOOLS_BACKUP_DIR` (padrão `${BACKUP_ROOT}/tools_<timestamp>`, mesmo caminho absoluto) antes de ser substituído.
+- Se a validação de uma etapa falhar, os arquivos daquela etapa voltam ao estado anterior e a fase não é marcada como concluída. Corrigir e repetir com `--phase tools --force`.
+- Cada etapa pode ser desligada no config: `INSTALL_FAIL2BAN`, `CONFIGURE_LOGROTATE`, `CONFIGURE_SUDOERS`.
+- O `jsoncdr` do `flux_install.sh` (`www-data ALL=(ALL) NOPASSWD: /bin/systemctl`) fica fora do padrão: dá ao www-data controle total do systemctl como root. Para instalar, incluir em `SUDOERS_FILES` no config.
+- Host que já passou pelo `--stage 3`: `--phase tools` aplica só esta fase.
+- O smoke passa a conferir o serviço `fail2ban` quando `INSTALL_FAIL2BAN=true`.
+
 Exemplo de config_<label>.conf
 ------------------------------
 Exemplo mínimo (NUNCA colocar senhas neste arquivo):

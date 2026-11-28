@@ -11,7 +11,7 @@
 #   --rollback      Restaura a camada FluxSBC (app/config/DB) de um backup.
 #   --stage N       Executa um estagio (1, 2 ou 3). Ver sequencia abaixo.
 #   --phase NOME    Executa uma unica fase (check|prepare|sources|upgrade|
-#                   legacy|php|odbc|modules|finalize|smoke).
+#                   legacy|php|odbc|modules|finalize|tools|smoke).
 #   --backup-dir D  Diretorio de backup (para rollback e validacao).
 #   --yes           Nao interativo (assume "yes" nas confirmacoes).
 #   --skip-migrations  Nao roda migrations de banco na finalizacao.
@@ -22,10 +22,13 @@
 #   Buster:   --stage 1 -> REBOOT -> --stage 2 (Bullseye) -> REBOOT
 #             -> --stage 2 (Bookworm) -> REBOOT -> --stage 3
 #
-# Estagio 3 (ordem): legacy -> php -> odbc -> modules -> finalize -> smoke.
+# Estagio 3 (ordem): legacy -> php -> odbc -> modules -> finalize -> tools
+#                   -> smoke.
 # legacy = libssl1.1 (compat ionCube 7.3) + OpenSSL legacy provider + Java 11.
 # finalize = migracao Git por CLONE novo (historias independentes), preservando
 # a arvore antiga em ${FLUX_SOURCE_DIR}_legado_<timestamp> (nao deleta).
+# tools = fail2ban (Event Guard), logrotate e sudoers.d a partir de
+# ${FLUX_SOURCE_DIR}/config, como no flux_install.sh.
 #
 # Portabilidade: codename de origem e arquitetura sao detectados em runtime.
 # As fases especificas do FluxSBC sao ignoradas (com aviso) quando o
@@ -112,6 +115,19 @@ INSTALL_LIBSSL11="${INSTALL_LIBSSL11:-true}"
 LIBSSL11_VERSION="${LIBSSL11_VERSION:-1.1.1w-0+deb11u1}"
 INSTALL_JAVA11="${INSTALL_JAVA11:-true}"
 
+# Fase tools (paridade com o flux_install.sh): usa os arquivos de
+# ${FLUX_CONFIG_SRC} do repositorio novo, disponivel apos o finalize.
+FLUX_CONFIG_SRC="${FLUX_CONFIG_SRC:-${FLUX_SOURCE_DIR}/config}"
+INSTALL_FAIL2BAN="${INSTALL_FAIL2BAN:-true}"
+CONFIGURE_LOGROTATE="${CONFIGURE_LOGROTATE:-true}"
+CONFIGURE_SUDOERS="${CONFIGURE_SUDOERS:-true}"
+# Arquivos de ${FLUX_CONFIG_SRC}/sudoers.d a instalar. O "jsoncdr" do
+# instalador (www-data ALL=(ALL) NOPASSWD: /bin/systemctl) da ao www-data
+# controle total do systemctl como root; so inclua aqui por decisao explicita.
+if [ -z "${SUDOERS_FILES+x}" ]; then
+    SUDOERS_FILES=(fluxsbc-event-guard fluxsbc-translations)
+fi
+
 # Rotulo do servidor (para logs/config)
 SERVER_LABEL="${SERVER_LABEL:-$(hostname -s 2>/dev/null || hostname)}"
 
@@ -122,6 +138,8 @@ STATE_FILE="${STATE_FILE:-${FLUXDIR}/.upgrade_state}"
 LOG_DIR="${LOG_DIR:-/var/log/flux}"
 TIMESTAMP="$(date '+%Y%m%d_%H%M%S')"
 LOG_FILE="${LOG_DIR}/flux_upgrade_${TIMESTAMP}.log"
+# Copia dos arquivos que a fase tools substitui (mesmo caminho absoluto).
+TOOLS_BACKUP_DIR="${TOOLS_BACKUP_DIR:-${BACKUP_ROOT}/tools_${TIMESTAMP}}"
 
 # Runtime dinamico
 ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
@@ -1162,6 +1180,204 @@ run_migrations() {
 #################################
 ####  FASE: smoke test  #########
 #################################
+#################################
+####  FASE: ferramentas  ########
+#################################
+# Paridade com o flux_install.sh em hosts antigos: fail2ban + jails do Event
+# Guard, logrotate e sudoers.d. Arquivo existente e diferente e copiado para
+# ${TOOLS_BACKUP_DIR} antes de ser substituido; se a validacao de uma etapa
+# falhar, os arquivos daquela etapa voltam ao estado anterior.
+
+# Registro "destino|copia" (copia vazia = destino nao existia antes).
+TOOLS_CHANGED=()
+
+tools_backup() {
+    local dst="$1" bkp
+    if [ -e "$dst" ]; then
+        bkp="${TOOLS_BACKUP_DIR}${dst}"
+        run mkdir -p "$(dirname "$bkp")" || return 1
+        run cp -a "$dst" "$bkp" || return 1
+        TOOLS_CHANGED+=("${dst}|${bkp}")
+    else
+        TOOLS_CHANGED+=("${dst}|")
+    fi
+}
+
+# Instala src em dst (root:root, modo informado). Conteudo igual: nao altera.
+tools_install_file() {
+    local src="$1" dst="$2" mode="$3"
+    [ -f "$src" ] || { err "arquivo de origem ausente: ${src}"; return 1; }
+    if [ -f "$dst" ] && cmp -s "$src" "$dst"; then
+        log "${dst}: sem alteracao."
+        return 0
+    fi
+    tools_backup "$dst" || return 1
+    run install -D -m "$mode" -o root -g root "$src" "$dst" || return 1
+    log "${dst}: instalado a partir de ${src}."
+}
+
+# Desfaz, do mais recente ao mais antigo, as alteracoes a partir do indice $1.
+tools_restore_from() {
+    local from="$1" i entry dst bkp
+    for (( i=${#TOOLS_CHANGED[@]}-1; i>=from; i-- )); do
+        entry="${TOOLS_CHANGED[$i]}"; dst="${entry%%|*}"; bkp="${entry#*|}"
+        if [ -n "$bkp" ]; then
+            run rm -f "$dst" && run cp -a "$bkp" "$dst" && warn "${dst}: restaurado de ${bkp}."
+        else
+            run rm -f "$dst" && warn "${dst}: removido (nao existia antes)."
+        fi
+    done
+}
+
+# Instala apenas os pacotes ausentes.
+tools_apt_install() {
+    local p missing=()
+    for p in "$@"; do
+        dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || missing+=("$p")
+    done
+    if [ "${#missing[@]}" -eq 0 ]; then
+        log "pacotes ja instalados: $*"
+        return 0
+    fi
+    export DEBIAN_FRONTEND=noninteractive
+    if [ "$TOOLS_APT_UPDATED" != "true" ]; then
+        apt_update_checked || return 1
+        TOOLS_APT_UPDATED="true"
+    fi
+    run apt-get install -y "${apt_opts[@]}" "${missing[@]}"
+}
+TOOLS_APT_UPDATED="false"
+
+tools_fail2ban() {
+    local src="${FLUX_CONFIG_SRC}/fail2ban" f jail start rc=0
+    local jails=(sip-auth-fail sip-auth-ip)
+    for f in "${jails[@]}" event_guard; do
+        [ -f "${src}/${f}.conf" ] || { err "fail2ban: ${src}/${f}.conf ausente; etapa pulada."; return 1; }
+    done
+    tools_apt_install fail2ban || { err "fail2ban: instalacao falhou."; return 1; }
+    tools_apt_install geoip-bin geoip-database \
+        || warn "geoip-bin/geoip-database nao instalados; Event Guard fica sem geolocalizacao."
+
+    start=${#TOOLS_CHANGED[@]}
+    # jail.local so e criado quando nao existe (preserva customizacoes).
+    if [ -f /etc/fail2ban/jail.local ]; then
+        log "/etc/fail2ban/jail.local ja existe; mantido."
+    else
+        tools_backup /etc/fail2ban/jail.local || return 1
+        run cp /etc/fail2ban/jail.conf /etc/fail2ban/jail.local || { tools_restore_from "$start"; return 1; }
+        log "/etc/fail2ban/jail.local criado a partir de jail.conf."
+    fi
+    for f in "${jails[@]}"; do
+        tools_install_file "${src}/${f}.conf" "/etc/fail2ban/filter.d/${f}.conf" 0644 || rc=1
+    done
+    tools_install_file "${src}/event_guard.conf" /etc/fail2ban/jail.d/event_guard.conf 0644 || rc=1
+    if [ "$rc" -ne 0 ]; then
+        tools_restore_from "$start"
+        return 1
+    fi
+
+    if is_dry; then
+        log "[DRY-RUN] fail2ban-client --test; enable + reload/start; status dos jails ${jails[*]}"
+        return 0
+    fi
+    if ! fail2ban-client --test >>"$LOG_FILE" 2>&1; then
+        err "fail2ban: configuracao invalida (detalhes no log); revertendo os arquivos."
+        tools_restore_from "$start"
+        return 1
+    fi
+    run systemctl enable fail2ban || warn "fail2ban: systemctl enable falhou."
+    if systemctl is-active --quiet fail2ban; then
+        run systemctl reload fail2ban
+    else
+        run systemctl start fail2ban
+    fi || { err "fail2ban: reload/start falhou (journalctl -u fail2ban)."; return 1; }
+    sleep 2
+    for jail in "${jails[@]}"; do
+        if fail2ban-client status "$jail" >/dev/null 2>&1; then
+            log "fail2ban: jail ${jail} ativo."
+        else
+            err "fail2ban: jail ${jail} nao iniciou (ver /var/log/fail2ban.log)."
+            rc=1
+        fi
+    done
+    return "$rc"
+}
+
+tools_logrotate() {
+    local src="${FLUX_CONFIG_SRC}/logrotate.d" f start rc=0
+    [ -d "$src" ] || { err "logrotate: ${src} ausente; etapa pulada."; return 1; }
+    tools_apt_install logrotate || { err "logrotate: instalacao falhou."; return 1; }
+
+    start=${#TOOLS_CHANGED[@]}
+    for f in "$src"/*; do
+        [ -f "$f" ] || continue
+        tools_install_file "$f" "/etc/logrotate.d/$(basename "$f")" 0644 || rc=1
+    done
+    # Limites do rsyslog como no flux_install.sh (size 30M, rotate 5).
+    if [ -f /etc/logrotate.d/rsyslog ] && grep -qwE 'daily|weekly|rotate 7' /etc/logrotate.d/rsyslog; then
+        tools_backup /etc/logrotate.d/rsyslog || rc=1
+        run sed -i -e 's/daily/size 30M/g' -e 's/weekly/size 30M/g' -e 's/rotate 7/rotate 5/g' \
+            /etc/logrotate.d/rsyslog || rc=1
+    fi
+    if [ "$rc" -ne 0 ]; then
+        tools_restore_from "$start"
+        return 1
+    fi
+    # Valida sem rotacionar (o instalador usa -f; no upgrade nao forca rotacao).
+    if ! is_dry && ! logrotate -d /etc/logrotate.conf >>"$LOG_FILE" 2>&1; then
+        err "logrotate: configuracao invalida (logrotate -d, detalhes no log); revertendo os arquivos."
+        tools_restore_from "$start"
+        return 1
+    fi
+    log "logrotate: configuracao validada."
+}
+
+tools_sudoers() {
+    local src="${FLUX_CONFIG_SRC}/sudoers.d" name start rc=0
+    [ -d "$src" ] || { err "sudoers: ${src} ausente; etapa pulada."; return 1; }
+    [ "${#SUDOERS_FILES[@]}" -gt 0 ] || { log "sudoers: SUDOERS_FILES vazio; nada a instalar."; return 0; }
+    tools_apt_install sudo || { err "sudoers: instalacao do sudo falhou."; return 1; }
+
+    for name in "${SUDOERS_FILES[@]}"; do
+        case "$name" in
+            ''|*/*|*.*|*~) err "sudoers: nome invalido '${name}' (sudo ignora nomes com '.' ou '~')."; rc=1; continue ;;
+        esac
+        if [ ! -f "${src}/${name}" ]; then
+            err "sudoers: ${src}/${name} ausente; pulado."; rc=1; continue
+        fi
+        if command -v visudo >/dev/null 2>&1 && ! visudo -c -f "${src}/${name}" >>"$LOG_FILE" 2>&1; then
+            err "sudoers: sintaxe invalida em ${src}/${name}; nao instalado."; rc=1; continue
+        fi
+        start=${#TOOLS_CHANGED[@]}
+        tools_install_file "${src}/${name}" "/etc/sudoers.d/${name}" 0440 || { rc=1; continue; }
+        if ! is_dry && ! visudo -c >>"$LOG_FILE" 2>&1; then
+            err "sudoers: visudo -c falhou apos instalar ${name}; revertendo."
+            tools_restore_from "$start"
+            rc=1
+        fi
+    done
+    [ "$rc" -eq 0 ] && log "sudoers: ${SUDOERS_FILES[*]} validados."
+    return "$rc"
+}
+
+phase_tools() {
+    log "=== FASE tools: fail2ban (Event Guard) + logrotate + sudoers.d ==="
+    if [ ! -d "$FLUX_CONFIG_SRC" ]; then
+        err "${FLUX_CONFIG_SRC} ausente: rode o finalize (clone do repositorio novo) antes."
+        return 1
+    fi
+    log "Origem: ${FLUX_CONFIG_SRC} | copia dos arquivos substituidos: ${TOOLS_BACKUP_DIR}"
+    local rc=0
+    if [ "$INSTALL_FAIL2BAN" = "true" ]; then tools_fail2ban || rc=1
+    else log "fail2ban: desativado (INSTALL_FAIL2BAN=${INSTALL_FAIL2BAN})."; fi
+    if [ "$CONFIGURE_LOGROTATE" = "true" ]; then tools_logrotate || rc=1
+    else log "logrotate: desativado (CONFIGURE_LOGROTATE=${CONFIGURE_LOGROTATE})."; fi
+    if [ "$CONFIGURE_SUDOERS" = "true" ]; then tools_sudoers || rc=1
+    else log "sudoers: desativado (CONFIGURE_SUDOERS=${CONFIGURE_SUDOERS})."; fi
+    [ "$rc" -eq 0 ] || warn "fase tools com falhas; corrija e repita com --phase tools --force."
+    return "$rc"
+}
+
 phase_smoke() {
     log "=== FASE smoke: validacao pos-upgrade ==="
     local fail=0
@@ -1173,6 +1389,10 @@ phase_smoke() {
     check_active nginx
     check_active freeswitch
     systemctl list-unit-files --no-legend 'mysql*.service' 2>/dev/null | grep -q . && check_active mysql
+    if [ "$INSTALL_FAIL2BAN" = "true" ] \
+        && systemctl list-unit-files --no-legend fail2ban.service 2>/dev/null | grep -q .; then
+        check_active fail2ban
+    fi
 
     run_sh "php${PHP_VER} -v | grep -i ioncube && echo 'ionCube: OK' || echo 'ionCube: AUSENTE'"
     run_sh "nginx -t 2>&1 | tail -2"
@@ -1278,6 +1498,7 @@ run_phase() {
         odbc)     phase_odbc ;;
         modules)  phase_modules ;;
         finalize) phase_finalize ;;
+        tools)    phase_tools ;;
         smoke)    phase_smoke ;;
         *) die "fase desconhecida: $name" ;;
     esac
@@ -1322,7 +1543,7 @@ run_stage() {
            detect_os
            [ "$CURRENT_CODENAME" = "$TARGET_CODENAME" ] || die "estagio 3 requer ${TARGET_CODENAME}; SO atual: ${CURRENT_CODENAME}."
            local stage_rc=0
-           for p in legacy php odbc modules finalize smoke; do
+           for p in legacy php odbc modules finalize tools smoke; do
                run_phase "$p" || { warn "fase '$p' com falha; revise o log."; stage_rc=1; }
            done
            [ "$stage_rc" -eq 0 ] && log "ESTAGIO 3 concluido. Revise o smoke test acima." \
@@ -1340,7 +1561,7 @@ run_stage() {
 # Fases oferecidas no menu. Se a sua versao do script tiver fases extras
 # (ex: repos), basta acrescentar o nome aqui.
 if [ -z "${MENU_PHASES+x}" ]; then
-    MENU_PHASES=(check prepare sources upgrade legacy php odbc modules finalize smoke)
+    MENU_PHASES=(check prepare sources upgrade legacy php odbc modules finalize tools smoke)
 fi
 
 menu_status() {
