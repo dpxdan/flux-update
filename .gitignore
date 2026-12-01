@@ -1,28 +1,29 @@
 ### macOS
 # Finder metadata
 .DS_Store
-
-# Thumbnails
-._*
-
-# Custom folder icons
-Icon
-
-# Volume root files
-.DocumentRevisions-V100
-.fseventsd
-.Spotlight-V100
-.TemporaryItems
-.Trashes
-.VolumeIcon.icns
-.com.apple.timemachine.donotpresent
-### Configs por servidor (dados reais de producao)
-config_*.conf
-!config.example.conf
-
 ### Saidas do flux_precheck.sh (dados do cliente)
 precheck_*.txt
 
 ### Dados por ambiente/cliente (nao versionar)
 ambientes/
 CLAUDE.local.md
+
+
+
+
+sftp-config.json
+.phpintel
+*/misc/*
+.DS_Store
+*/config/development
+*/logs/log-*.php
+!*/logs/index.html
+*/cache/*
+!system/cache/*
+!*/cache/index.html
+!*/cache/.htaccess
+
+application/logs/*
+!application/logs/index.html
+!application/logs/.htaccess
+.vscode/
