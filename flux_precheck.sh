@@ -157,6 +157,23 @@ check_system() {
     done
     info "Memoria: $(LC_ALL=C free -m 2>/dev/null | awk '/^Mem:/{print $2" MB total, "$7" MB disponivel"}')"
 
+    # Sem linha ativa para "/" no fstab, com "ro" na cmdline, a raiz fica
+    # somente leitura apos o reboot (CONTEL, reboot 1).
+    if awk '$1 !~ /^#/ && NF >= 2 && $2 == "/" {f=1} END {exit !f}' /etc/fstab 2>/dev/null; then
+        ok "fstab: linha ativa para '/'."
+    else
+        fail "fstab sem linha ativa para '/': o reboot montaria a raiz somente leitura. Corrigir antes do estagio 1."
+        grep -nE '[[:space:]]/[[:space:]]|swap' /etc/fstab 2>/dev/null | sed 's/^/          /'
+    fi
+    if awk '$1 !~ /^#/ && $3 == "swap" {f=1} END {exit !f}' /etc/fstab 2>/dev/null; then
+        ok "fstab: swap ativo."
+    elif [ "$(awk 'NR>1' /proc/swaps 2>/dev/null | wc -l)" -gt 0 ]; then
+        warn "Swap em uso, mas sem linha ativa no fstab: nao volta apos o reboot."
+    fi
+    if dpkg -l sendmail-bin 2>/dev/null | grep -q '^ii'; then
+        info "sendmail-bin instalado: o estagio 2 para o MTA antes do full-upgrade (postinst do sendmail-bin novo)."
+    fi
+
     if have cloud-init; then
         warn "cloud-init presente: confirme que nao regenera /etc/apt/sources.list nem rede no reboot."
         grep -rhsE 'preserve_sources_list|manage_etc_hosts' /etc/cloud/cloud.cfg /etc/cloud/cloud.cfg.d/ 2>/dev/null \
@@ -310,6 +327,28 @@ check_mysql() {
     info "Databases: $(db_q 'SHOW DATABASES;' | tr '\n' ' ')"
     info "Tamanho ${DB_NAME}: $(db_q "SELECT ROUND(SUM(data_length+index_length)/1024/1024) FROM information_schema.tables WHERE table_schema='${DB_NAME}';") MB"
 
+    # sql_mode com datas zero: migrations com default '0000-00-00' falham
+    # (ERROR 1067); o script relaxa so a sessao das migrations.
+    local mode
+    mode="$(db_q 'SELECT @@GLOBAL.sql_mode;')"
+    info "sql_mode global: ${mode:-?}"
+    case ",${mode}," in
+        *,NO_ZERO_DATE,*|*,NO_ZERO_IN_DATE,*)
+            warn "sql_mode com NO_ZERO_DATE/NO_ZERO_IN_DATE: migrations com data zero dependem do sql_mode de sessao do script (post-merge do repo novo NAO relaxa)." ;;
+    esac
+
+    # Views invalidas quebram o mysqldump do backup (CONTEL: view_invoices).
+    local v bad=""
+    while IFS= read -r v; do
+        [ -n "$v" ] || continue
+        db_q "SELECT 1 FROM \`${v//\`/\`\`}\` LIMIT 0;" >/dev/null 2>&1 || bad="${bad} ${v}"
+    done < <(db_q "SELECT table_name FROM information_schema.views WHERE table_schema='${DB_NAME}';")
+    if [ -n "$bad" ]; then
+        fail "View(s) invalida(s) em ${DB_NAME}:${bad} - o dump do backup vai falhar; corrigir ou remover antes do backup."
+    else
+        ok "Nenhuma view invalida em ${DB_NAME}."
+    fi
+
     local has total files_local unreg=0 f fn
     has="$(db_q "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='${DB_NAME}' AND table_name='sql_migration_history';")"
     if [ "$has" != "1" ]; then
@@ -357,6 +396,13 @@ check_freeswitch() {
         info "Chamadas ativas: $(fs_cli -x 'show calls count' 2>/dev/null | grep -Eo '[0-9]+ total' | head -1)"
         info "Sofia:"
         fs_cli -x 'sofia status' 2>/dev/null | grep -E 'profile|gateway' | head -30 | sed 's/^/          /'
+        local profiles
+        profiles="$(fs_cli -x 'sofia status' 2>/dev/null | awk '$2 == "profile" {print $1}' | sort -u | paste -sd' ' -)"
+        if [ -n "$profiles" ]; then
+            ok "Perfis sofia ativos (linha de base do smoke): ${profiles}"
+        else
+            warn "Nenhum perfil sofia ativo: o smoke nao tera linha de base (definir EXPECTED_SOFIA_PROFILES no config)."
+        fi
     else
         warn "fs_cli indisponivel."
     fi
@@ -402,7 +448,7 @@ check_php() {
 check_odbc() {
     section "ODBC"
     local multi
-    multi="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || echo "$(uname -m)-linux-gnu")"
+    multi="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || gcc -print-multiarch 2>/dev/null || echo "$(uname -m)-linux-gnu")"
     if ls "/usr/lib/${multi}/odbc"/libmyodbc8* >/dev/null 2>&1; then
         ok "Driver libmyodbc8 em /usr/lib/${multi}/odbc."
     else
@@ -470,8 +516,12 @@ check_git() {
         "${g[@]}" status --porcelain --ignored 2>/dev/null | grep '^!!' | head -30 | sed 's/^/          /'
     fi
     ahead="$("${g[@]}" rev-list --count '@{u}..HEAD' 2>/dev/null || echo '?')"
-    [ "$ahead" = "0" ] && ok "Sem commits locais a frente do upstream." \
-        || warn "Commits locais a frente do upstream: ${ahead}"
+    if [ "$ahead" = "0" ]; then
+        ok "Sem commits locais a frente do upstream."
+    else
+        warn "Commits locais a frente do upstream: ${ahead} (nao irao para o clone novo; o finalize grava format-patch em ${FLUX_SOURCE_DIR}_alteracoes_locais_<timestamp>):"
+        "${g[@]}" log --format='%h %ci %an %s' '@{u}..HEAD' 2>/dev/null | head -40 | sed 's/^/          /'
+    fi
 
     if GIT_TERMINAL_PROMPT=0 timeout 20 git ls-remote --heads "$GIT_URL_NEW" "$GIT_BRANCH" >/dev/null 2>&1; then
         ok "Acesso nao interativo a ${GIT_URL_NEW} (${GIT_BRANCH}) OK."
