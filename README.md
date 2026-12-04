@@ -214,6 +214,55 @@ Regras:
 - Host que já passou pelo `--stage 3`: `--phase tools` aplica só esta fase.
 - O smoke passa a conferir o serviço `fail2ban` quando `INSTALL_FAIL2BAN=true`.
 
+Scripts auxiliares
+------------------
+Ferramentas avulsas, fora do fluxo de estágios. Rodam como root no servidor, a partir de `/root/flux-update`. Credenciais só pelo ambiente ou pelo `flux-config.conf`, nunca por argumento.
+
+### Banco em uso diferente de `flux`
+
+O `flux_backup_pre_upgrade.sh` faz o dump de `DB_NAME` (padrão `flux`), lido do ambiente. Quando o `dbname` do `/var/lib/flux/flux-config.conf` for outro (ex.: `flux6`), passe-o na chamada, senão o dump sai do banco errado:
+
+```bash
+DB_NAME=flux6 ./flux_backup_pre_upgrade.sh -l <label>
+```
+
+### backup_extra.sh
+
+Complementa um backup já feito pelo `flux_backup_pre_upgrade.sh`, no mesmo diretório:
+
+- dump de bancos adicionais (`-b`, repetível), com `--single-transaction`;
+- `sistema-extra.tar.gz`: fstab, rede, hosts, resolv, firewalld, monit, cron do sistema e grub;
+- `firewall_runtime.txt`: `iptables-save`, `ip6tables-save`, `firewall-cmd`, endereços, rotas e `findmnt /`;
+- `artefatos-locais.tar.gz`: arquivos informados com `-a` (repetível), como patches e schemas.
+
+No fim regera o `SHA256SUMS` e confere todos os arquivos. Não sobrescreve arquivo existente e não para serviços.
+
+```bash
+./backup_extra.sh -l <label> -b flux -a /root/<label>_customizacoes.patch
+```
+
+- Diretório: o mais recente `BACKUP_ROOT/<label>_*` com `SHA256SUMS` (ou `-d DIR`).
+- Credenciais: `FLUX_DB_USER` (padrão `fluxuser`) e `FLUX_DB_PASS`; sem `FLUX_DB_PASS`, lê o `dbpass` do `flux-config.conf`. A senha vai para um arquivo temporário 600, removido na saída.
+- Saída: `0` OK, `1` uso, `2` pré-condição, `4` concluído com erro.
+
+### mover_banco.sh
+
+Renomeia um banco MySQL no mesmo servidor sem copiar dados (ex.: `flux6` para `flux`). As tabelas vão por `RENAME TABLE`, que só altera metadados; views, triggers, procedures, functions e eventos são recriados no destino a partir de `mysqldump`, com o nome do banco trocado. Antes de alterar, grava os dumps, o plano e um `rollback.sh` em `WORKROOT` (padrão `/root/mover_banco/<origem>_para_<destino>_<timestamp>`).
+
+```bash
+read -r DBU && read -rs DBP && export DBU DBP
+./mover_banco.sh --from <origem> --to <destino> --dry-run
+./mover_banco.sh --from <origem> --to <destino> [--disable-events]
+unset DBU DBP
+```
+
+- Pré-requisitos: serviços parados (nenhuma conexão no banco de origem); destino ausente ou vazio; nenhuma FK entre bancos; o definer das views com `SELECT` no destino (senão o MySQL recusa a view, erro 1143).
+- Triggers não atravessam bancos no `RENAME TABLE`: o script os remove antes e recria depois.
+- `RENAME_LOCK_TIMEOUT` (padrão 30 s) limita a espera por metadata lock em cada DDL; sem ele a espera seria indefinida.
+- `--disable-events` cria os eventos do destino desligados (útil ao arquivar um banco antigo).
+- Depois da troca, apontar `dbname` no `flux-config.conf` e `DATABASE` no DSN do `/etc/odbc.ini` para o banco novo.
+- Saída: `0` OK, `1` uso, `2` pré-condição, `3` falha antes do `RENAME` (origem restaurada), `4` falha depois do `RENAME` (rodar o `rollback.sh` gerado).
+
 Exemplo de config_<label>.conf
 ------------------------------
 Exemplo mínimo (NUNCA colocar senhas neste arquivo):
