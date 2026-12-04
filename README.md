@@ -169,12 +169,33 @@ sudo ./flux_precheck.sh --config=config_<label>.conf | tee /root/precheck_<label
 ```
 Saída: `0` sem itens ERRO, `4` com itens ERRO (bloqueantes), `1` uso/permissão.
 
+Itens que também entram: linha ativa de `/` e do swap no `/etc/fstab`, views inválidas no banco (quebram o dump do backup), `sql_mode` com datas zero, perfis sofia ativos (linha de base do smoke) e a lista dos commits locais à frente do upstream.
+
 Migrations (fase finalize)
 --------------------------
 - Lista as pendentes antes de aplicar; em `--dry-run` apenas lista (consultas SELECT).
 - Histórico `sql_migration_history` ausente ou vazio: aborta (todas seriam reaplicadas). Para forçar: `ALLOW_FULL_MIGRATIONS=true`.
 - Pede confirmação com a contagem e para na primeira migration com falha.
 - Falha nas migrations deixa a fase `finalize` sem marcar como concluída; repetir com `--phase finalize --force`.
+- Cada arquivo roda com o `sql_mode` da sessão sem `NO_ZERO_DATE`/`NO_ZERO_IN_DATE` (várias migrations usam ou herdam default de data zero; no MySQL 8 isso dá ERROR 1067). O `sql_mode` global não muda. O `githooks/post-merge` do repositório novo não faz esse ajuste.
+
+Migração Git (fase finalize)
+----------------------------
+- A comparação do origin com `GIT_URL_NEW` ignora maiúsculas, credencial na URL, barra final e sufixo `.git`. Origin diferente de `GIT_URL_OLD` e de `GIT_URL_NEW` gera aviso.
+- Antes do clone, commits locais à frente do upstream (format-patch) e alterações não commitadas (diff binário) vão para `${FLUX_SOURCE_DIR}_alteracoes_locais_<timestamp>/`. Se essa cópia falhar, o clone não roda.
+- Falha na migração Git interrompe o `finalize` antes dos symlinks e das migrations.
+
+Salvaguardas dos saltos de SO
+-----------------------------
+- `check`: aborta (código 7) se `/etc/fstab` não tiver linha ativa para `/` (o reboot montaria a raiz somente leitura). Também grava a linha de base dos perfis sofia em `SOFIA_BASELINE_FILE` (padrão `${FLUXDIR}/.sofia_profiles_pre_upgrade`), uma única vez.
+- `upgrade`: para o sendmail antigo antes do `full-upgrade`; se o `full-upgrade` falhar, tenta uma vez `dpkg --configure -a`, `apt-get -f install` e de novo o `full-upgrade`.
+- No codename alvo, antes de cada `apt-get update` e no fim do salto: se o `mysql.list` estiver em outra suite ou com keyring ausente (o `mysql-apt-config` atualizado regrava a lista), as listas sury/MySQL são refeitas.
+- ODBC: diretório do driver resolvido pela tripla multiarch real (`x86_64-linux-gnu` em amd64), mesmo sem `dpkg-dev`; a fase avisa quando o `odbcinst.ini` aponta para driver inexistente.
+
+Smoke
+-----
+- 0 perfis sofia ativos = falha.
+- Perfis esperados: `EXPECTED_SOFIA_PROFILES` (config) ou a linha de base gravada antes do upgrade; perfil ausente = falha.
 
 Ferramentas (fase tools)
 ------------------------

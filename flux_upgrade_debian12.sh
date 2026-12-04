@@ -128,6 +128,10 @@ if [ -z "${SUDOERS_FILES+x}" ]; then
     SUDOERS_FILES=(fluxsbc-event-guard fluxsbc-translations)
 fi
 
+# Perfis SIP (sofia) que o smoke exige. Vazio = usar a linha de base gravada
+# antes do upgrade em ${SOFIA_BASELINE_FILE}. Ex.: EXPECTED_SOFIA_PROFILES="internal external"
+EXPECTED_SOFIA_PROFILES="${EXPECTED_SOFIA_PROFILES:-}"
+
 # Rotulo do servidor (para logs/config)
 SERVER_LABEL="${SERVER_LABEL:-$(hostname -s 2>/dev/null || hostname)}"
 
@@ -135,6 +139,7 @@ SERVER_LABEL="${SERVER_LABEL:-$(hostname -s 2>/dev/null || hostname)}"
 BACKUP_ROOT="${BACKUP_ROOT:-/var/backups/flux}"
 BACKUP_DIR="${BACKUP_DIR:-}"
 STATE_FILE="${STATE_FILE:-${FLUXDIR}/.upgrade_state}"
+SOFIA_BASELINE_FILE="${SOFIA_BASELINE_FILE:-${FLUXDIR}/.sofia_profiles_pre_upgrade}"
 LOG_DIR="${LOG_DIR:-/var/log/flux}"
 TIMESTAMP="$(date '+%Y%m%d_%H%M%S')"
 LOG_FILE="${LOG_DIR}/flux_upgrade_${TIMESTAMP}.log"
@@ -143,8 +148,27 @@ TOOLS_BACKUP_DIR="${TOOLS_BACKUP_DIR:-${BACKUP_ROOT}/tools_${TIMESTAMP}}"
 
 # Runtime dinamico
 ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
-MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || echo "${ARCH}-linux-gnu")"
-ODBC_DRIVER_DIR="/usr/lib/${MULTIARCH}/odbc"
+
+# Tripla multiarch (ex.: x86_64-linux-gnu). O dpkg-architecture vem do
+# dpkg-dev, ausente na maioria dos servidores; "${ARCH}-linux-gnu" daria
+# "amd64-linux-gnu", diretorio que nao existe.
+resolve_multiarch() {
+    local m=""
+    m="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || true)"
+    [ -n "$m" ] || m="$(gcc -print-multiarch 2>/dev/null || true)"
+    if [ -z "$m" ]; then
+        case "$ARCH" in
+            amd64) m="x86_64-linux-gnu" ;;
+            arm64) m="aarch64-linux-gnu" ;;
+            i386)  m="i386-linux-gnu" ;;
+            armhf) m="arm-linux-gnueabihf" ;;
+            *)     m="$(uname -m)-linux-gnu" ;;
+        esac
+    fi
+    printf '%s\n' "$m"
+}
+MULTIARCH="${MULTIARCH:-$(resolve_multiarch)}"
+ODBC_DRIVER_DIR="${ODBC_DRIVER_DIR:-/usr/lib/${MULTIARCH}/odbc}"
 CURRENT_CODENAME=""
 
 # Saida dos comandos no terminal alem do log (mantem prompts visiveis)
@@ -413,10 +437,42 @@ rewrite_debian_sources() {
     return 0
 }
 
+# Retorna 0 se as linhas ativas do repo.mysql.com usam a suite informada e
+# um keyring signed-by existente. O mysql-apt-config, ao ser atualizado no
+# salto de versao, regrava o mysql.list com a suite que ele mesmo escolhe
+# (ex.: stretch) e signed-by=/usr/share/keyrings/mysql-apt-config.gpg.
+mysql_list_ok() {
+    local suite="$1" line kr s
+    while IFS= read -r line; do
+        s="$(printf '%s\n' "$line" | sed -E 's/^[[:space:]]*deb[[:space:]]+(\[[^]]*\][[:space:]]+)?[^[:space:]]+[[:space:]]+([^[:space:]]+).*/\2/')"
+        [ "$s" = "$suite" ] || return 1
+        kr="$(printf '%s\n' "$line" | sed -n -E 's/.*signed-by=([^] ]+).*/\1/p')"
+        [ -z "$kr" ] || [ -s "$kr" ] || return 1
+    done < <(grep -rhsE '^[[:space:]]*deb[[:space:]].*repo\.mysql\.com' /etc/apt/sources.list /etc/apt/sources.list.d/)
+    return 0
+}
+
+# No codename alvo, refaz as listas sury/MySQL se o mysql.list estiver fora
+# da suite ou com keyring ausente. Nao age em buster/bullseye (fases prepare
+# e sources ja tratam os repos de terceiros nesses saltos).
+ensure_third_party_target() {
+    local suite="$1"
+    [ "$suite" = "$TARGET_CODENAME" ] || return 0
+    mysql_repo_in_use || return 0
+    if mysql_list_ok "$suite"; then
+        return 0
+    fi
+    warn "mysql.list fora de '${suite}' ou com keyring ausente (mysql-apt-config). Reescrevendo."
+    run_sh "grep -rhsE '^[[:space:]]*deb[[:space:]].*repo\.mysql\.com' /etc/apt/sources.list /etc/apt/sources.list.d/ || true"
+    fix_third_party_repos "$suite"
+}
+
 # apt-get update com diagnostico: em caso de falha, mostra as linhas Err/W
 # para identificar qual repositorio quebrou.
 apt_update_checked() {
     local out rc suite="${1:-$CURRENT_CODENAME}"
+    if [ -z "$suite" ]; then detect_os; suite="$CURRENT_CODENAME"; fi
+    ensure_third_party_target "$suite" || return 1
     if is_dry; then
         if [ "$suite" = "buster" ] || [ "$suite" = "bullseye" ]; then
             log "[DRY-RUN] apt-get -o Acquire::Check-Valid-Until=false update"
@@ -567,6 +623,34 @@ EOF
 #################################
 ####  FASE: verificacao  ########
 #################################
+# Nomes dos perfis sofia ativos, um por linha (vazio se fs_cli indisponivel).
+sofia_profiles() {
+    command -v fs_cli >/dev/null 2>&1 || return 0
+    fs_cli -x 'sofia status' 2>/dev/null | awk '$2 == "profile" {print $1}' | sort -u
+}
+
+# Grava a linha de base dos perfis sofia, uma unica vez (nao sobrescreve).
+save_sofia_baseline() {
+    local profiles
+    [ -s "$SOFIA_BASELINE_FILE" ] && { log "Linha de base sofia ja gravada: $(paste -sd' ' "$SOFIA_BASELINE_FILE")"; return 0; }
+    profiles="$(sofia_profiles)"
+    if [ -z "$profiles" ]; then
+        warn "Nenhum perfil sofia ativo agora; linha de base NAO gravada (use EXPECTED_SOFIA_PROFILES no config)."
+        return 0
+    fi
+    if is_dry; then log "[DRY-RUN] gravar linha de base sofia: $(printf '%s\n' "$profiles" | paste -sd' ' -)"; return 0; fi
+    mkdir -p "$(dirname "$SOFIA_BASELINE_FILE")"
+    printf '%s\n' "$profiles" > "$SOFIA_BASELINE_FILE"
+    log "Linha de base sofia gravada em ${SOFIA_BASELINE_FILE}: $(paste -sd' ' "$SOFIA_BASELINE_FILE")"
+}
+
+# 0 se /etc/fstab tem linha ativa montando "/". Sem ela, com "ro" na
+# cmdline do kernel, a raiz fica somente leitura apos o reboot (CONTEL,
+# reboot 1: linhas da raiz e do swap comentadas).
+fstab_root_ok() {
+    awk '$1 !~ /^#/ && NF >= 2 && $2 == "/" {found=1} END {exit !found}' /etc/fstab 2>/dev/null
+}
+
 phase_check() {
     log "=== FASE check: pre-requisitos ==="
     [ "$(id -u)" -eq 0 ] || die "execute como root."
@@ -574,6 +658,13 @@ phase_check() {
 
     detect_os
     resolve_transition_target || return 1
+
+    if ! fstab_root_ok; then
+        run_sh "grep -nE '[[:space:]]/[[:space:]]|swap' /etc/fstab || true"
+        die "/etc/fstab sem linha ativa para '/': o proximo reboot montaria a raiz somente leitura. Corrija o fstab antes de prosseguir." 7
+    fi
+    log "fstab: linha ativa para '/' presente."
+    save_sofia_baseline
 
     if [ "$CURRENT_CODENAME" = "$TARGET_CODENAME" ]; then
         warn "SO ja esta em ${TARGET_CODENAME}. As fases de OS serao no-op."
@@ -699,6 +790,19 @@ phase_sources() {
 #################################
 ####  FASE: upgrade OS  #########
 #################################
+# Para o MTA da release antiga. Com o sendmail-mta antigo rodando, o postinst
+# do sendmail-bin novo falha ("MTA is already running") e deixa desconfigurados
+# os pacotes que dependem de mail-transport-agent (freeswitch-mod-voicemail,
+# freeswitch-meta-all). pkill -x casa so o nome do processo; -f casaria a
+# propria linha de comando do bash -c e mataria o shell.
+stop_legacy_mta() {
+    dpkg -l sendmail-bin 2>/dev/null | grep -q '^ii' || return 0
+    log "Parando o sendmail antigo antes do full-upgrade."
+    run_sh "systemctl stop sendmail 2>/dev/null || true"
+    run_sh "pkill -x sendmail-mta 2>/dev/null || true; pkill -x sendmail-msp 2>/dev/null || true"
+    return 0
+}
+
 phase_upgrade() {
     detect_os
     resolve_transition_target || return 1
@@ -711,11 +815,24 @@ phase_upgrade() {
         || die "Upgrade cancelado pelo operador." 6
     log "Parando servicos do FluxSBC antes do upgrade (janela de manutencao)..."
     run_sh "systemctl stop freeswitch php${PHP_VER}-fpm nginx event_guard json_cdr 2>/dev/null || true"
+    stop_legacy_mta
     apt_update_checked "$TRANSITION_TARGET" || return 1
     run apt-get -y upgrade --without-new-pkgs "${apt_opts[@]}" || return $?
-    run apt-get -y full-upgrade "${apt_opts[@]}" || return $?
+    if ! run apt-get -y full-upgrade "${apt_opts[@]}"; then
+        # Postinst que falha por servico antigo ainda rodando (caso do
+        # sendmail-bin no CONTEL) deixa pacotes desconfigurados. Uma tentativa
+        # de concluir com dpkg --configure -a antes de abortar.
+        warn "full-upgrade falhou; parando o MTA antigo e tentando 'dpkg --configure -a' uma vez."
+        stop_legacy_mta
+        run dpkg --configure -a || { err "dpkg --configure -a falhou; corrija e repita a fase com --force."; return 1; }
+        run apt-get -y -f install "${apt_opts[@]}" || return $?
+        run apt-get -y full-upgrade "${apt_opts[@]}" || return $?
+        log "full-upgrade concluido apos 'dpkg --configure -a'."
+    fi
     run apt-get -y --purge autoremove || return $?
     run_sh "dpkg --audit || true"
+    # O mysql-apt-config atualizado no salto pode ter regravado o mysql.list.
+    ensure_third_party_target "$TRANSITION_TARGET" || warn "Revise o mysql.list antes do proximo apt-get update."
     log "Upgrade para ${TRANSITION_TARGET} concluido. REBOOT obrigatorio antes de repetir --stage 2 ou executar --stage 3."
 }
 
@@ -821,8 +938,8 @@ install_java11() {
         chmod 0644 /etc/apt/keyrings/adoptium.gpg
         echo "deb [signed-by=/etc/apt/keyrings/adoptium.gpg] https://packages.adoptium.net/artifactory/deb ${TARGET_CODENAME} main" \
             > /etc/apt/sources.list.d/adoptium.list
-        if ! apt-get update >>"$LOG_FILE" 2>&1; then
-            warn "apt-get update falhou apos adicionar o repo Adoptium."
+        if ! apt_update_checked "$TARGET_CODENAME"; then
+            warn "apt-get update falhou apos adicionar o repo Adoptium (repositorio com erro listado acima)."
             return 1
         fi
         if apt-get install -y temurin-11-jdk >>"$LOG_FILE" 2>&1; then
@@ -846,6 +963,7 @@ phase_legacy() {
         warn "Fase legacy prevista para Debian 12 (atual=${CURRENT_CODENAME}). Prosseguindo com cautela."
     fi
     export DEBIAN_FRONTEND=noninteractive
+    ensure_third_party_target "$CURRENT_CODENAME" || return 1
     install_libssl11
     configure_openssl_legacy
     install_java11
@@ -939,8 +1057,23 @@ phase_odbc() {
     fi
 
     # Diagnostico
+    log "Diretorio do driver ODBC: ${ODBC_DRIVER_DIR}"
     run_sh "odbcinst -q -d 2>/dev/null || true"
     run_sh "cat /etc/odbcinst.ini 2>/dev/null || true"
+    # Driver= do odbcinst.ini apontando para arquivo inexistente quebra o
+    # mod_odbc/CDR do FreeSWITCH sem erro visivel aqui.
+    if ! is_dry && [ -r /etc/odbcinst.ini ]; then
+        local drv
+        while IFS= read -r drv; do
+            drv="${drv%%[[:space:]]*}"
+            case "$drv" in /*) ;; *) continue ;; esac
+            if [ -e "$drv" ]; then
+                log "odbcinst.ini: driver presente: ${drv}"
+            else
+                warn "odbcinst.ini aponta para driver inexistente: ${drv}"
+            fi
+        done < <(sed -n -E 's/^[[:space:]]*(Driver|Setup)[[:space:]]*=[[:space:]]*//p' /etc/odbcinst.ini)
+    fi
     if command -v isql >/dev/null 2>&1; then
         run_sh "isql -v ${DB_NAME} 2>&1 <<<'quit' | tail -5 || true"
     fi
@@ -984,7 +1117,7 @@ phase_finalize() {
     log "=== FASE finalize: migracao Git (clone) + symlinks + permissoes + migrations ==="
 
     # 1) Migracao Git por CLONE novo (historias independentes)
-    migrate_git_repo
+    migrate_git_repo || { err "Migracao Git falhou; finalize interrompido antes de symlinks e migrations."; return 1; }
 
     # 2) Symlinks para a nova arvore (webroot + scripts Lua)
     refresh_symlinks
@@ -1020,15 +1153,56 @@ phase_finalize() {
     return "$fs_rc"
 }
 
+# Normaliza URL Git para comparacao: minusculas, sem credencial, sem barra
+# final e sem sufixo .git (ex.: "https://github.com/fluxtelecom/fluxv6/" do
+# CONTEL era tratado como diferente de "https://github.com/fluxtelecom/fluxv6").
+norm_git_url() {
+    printf '%s\n' "$1" | tr '[:upper:]' '[:lower:]' \
+        | sed -E 's#^(https?://)[^/@]+@#\1#; s#/+$##; s#\.git$##; s#/+$##'
+}
+
+# Guarda o que o clone novo descarta: commits locais que nao estao no
+# remoto antigo (format-patch) e alteracoes nao commitadas (diff binario).
+save_local_changes() {
+    local dir="$1" out="$2" ahead dirty upstream
+    upstream="$(git -C "$dir" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)"
+    if [ -n "$upstream" ]; then
+        ahead="$(git -C "$dir" rev-list --count "${upstream}..HEAD" 2>/dev/null || echo 0)"
+    else
+        ahead=0
+        warn "Branch atual de ${dir} sem upstream; commits locais nao verificados."
+    fi
+    dirty="$(git -C "$dir" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+    log "Arvore atual: ${ahead} commit(s) a frente de '${upstream:-<sem upstream>}', ${dirty} alteracao(oes) nao commitada(s)."
+    [ "${ahead:-0}" -gt 0 ] || [ "${dirty:-0}" -gt 0 ] || return 0
+    run mkdir -p "$out" || return 1
+    if [ "${ahead:-0}" -gt 0 ]; then
+        run git -C "$dir" format-patch -q "${upstream}..HEAD" -o "$out/commits_locais" \
+            || { err "format-patch dos commits locais falhou."; return 1; }
+        run_sh "git -C '$dir' log --oneline '${upstream}..HEAD' > '$out/commits_locais.txt'" || return 1
+    fi
+    if [ "${dirty:-0}" -gt 0 ]; then
+        run_sh "git -C '$dir' diff --binary HEAD > '$out/alteracoes_nao_commitadas.patch' && \
+            git -C '$dir' status --porcelain > '$out/status_porcelain.txt'" || return 1
+    fi
+    log "Alteracoes locais guardadas em ${out}."
+}
+
 # Migracao entre repositorios de historia INDEPENDENTE: clone novo, preservando
 # a arvore atual em ${FLUX_SOURCE_DIR}_legado_<timestamp> (nao deleta nada).
 migrate_git_repo() {
     [ -d "$FLUX_SOURCE_DIR" ] || { warn "Dir ${FLUX_SOURCE_DIR} ausente."; return 0; }
-    local cur legado po
+    local cur cur_n legado po
     cur="$(git -C "$FLUX_SOURCE_DIR" remote get-url "$GIT_REMOTE" 2>/dev/null || echo '')"
+    cur_n="$(norm_git_url "$cur")"
     log "Origem Git atual: ${cur:-<nenhuma>}"
 
-    if [ "$cur" = "$GIT_URL_NEW" ]; then
+    if [ -n "$cur" ] && [ "$cur_n" != "$(norm_git_url "$GIT_URL_NEW")" ] \
+            && [ "$cur_n" != "$(norm_git_url "$GIT_URL_OLD")" ]; then
+        warn "Origem atual diferente de GIT_URL_OLD (${GIT_URL_OLD}) e de GIT_URL_NEW; confira o config do servidor."
+    fi
+
+    if [ -n "$cur" ] && [ "$cur_n" = "$(norm_git_url "$GIT_URL_NEW")" ]; then
         log "Repositorio ja e o novo; pull incremental."
         run git -C "$FLUX_SOURCE_DIR" fetch "$GIT_REMOTE"
         run_sh "git -C '$FLUX_SOURCE_DIR' checkout '$GIT_BRANCH' 2>/dev/null || true"
@@ -1041,6 +1215,10 @@ migrate_git_repo() {
         || { warn "Migracao Git pulada pelo operador."; return 0; }
 
     legado="${FLUX_SOURCE_DIR}_legado_${TIMESTAMP}"
+    if [ -d "${FLUX_SOURCE_DIR}/.git" ]; then
+        save_local_changes "$FLUX_SOURCE_DIR" "${FLUX_SOURCE_DIR}_alteracoes_locais_${TIMESTAMP}" \
+            || { err "Falha ao guardar alteracoes locais; clone NAO executado."; return 1; }
+    fi
     run mv "$FLUX_SOURCE_DIR" "$legado"
     if ! run git clone "$GIT_URL_NEW" "$FLUX_SOURCE_DIR"; then
         err "git clone falhou. Restaurando arvore legada."
@@ -1089,6 +1267,12 @@ refresh_symlinks() {
 # Consulta escalar no banco (-N -B). Uso: db_scalar <cnf> <sql>
 db_scalar() {
     mysql --defaults-extra-file="$1" "$DB_NAME" -N -B -e "$2" 2>>"$LOG_FILE"
+}
+
+# Remove NO_ZERO_DATE e NO_ZERO_IN_DATE de uma lista de sql_mode.
+relax_sql_mode() {
+    printf '%s\n' "$1" | tr ',' '\n' \
+        | awk 'NF && $0 != "NO_ZERO_DATE" && $0 != "NO_ZERO_IN_DATE"' | paste -sd, -
 }
 
 # Aplica migrations pendentes de database/updates, registrando cada uma em
@@ -1161,11 +1345,24 @@ run_migrations() {
             || { err "Falha ao criar ${log_table}."; rm -f "$cnf"; TMP_MYCNF=""; return 1; }
     fi
 
+    # MySQL 8 com NO_ZERO_DATE/NO_ZERO_IN_DATE recusa defaults de data zero
+    # que varias migrations usam ou herdam (ERROR 1067 em cdrs.end_stamp no
+    # CONTEL). O modo e relaxado so na sessao do cliente que aplica cada
+    # arquivo; o sql_mode GLOBAL nao e alterado.
+    local sql_mode_orig sql_mode_mig
+    local -a init_opt=()
+    sql_mode_orig="$(db_scalar "$cnf" "SELECT @@GLOBAL.sql_mode;" || true)"
+    sql_mode_mig="$(relax_sql_mode "$sql_mode_orig")"
+    if [ "$sql_mode_mig" != "$sql_mode_orig" ]; then
+        init_opt=("--init-command=SET SESSION sql_mode='${sql_mode_mig}'")
+        log "sql_mode das migrations (somente sessao): '${sql_mode_mig}' (global: '${sql_mode_orig}')"
+    fi
+
     local rc=0
     for f in "${pending[@]}"; do
         fn="$(basename "$f")"
         log "Aplicando migration: $fn"
-        if mysql --defaults-extra-file="$cnf" "$DB_NAME" < "$f" >>"$LOG_FILE" 2>&1; then
+        if mysql --defaults-extra-file="$cnf" "${init_opt[@]}" "$DB_NAME" < "$f" >>"$LOG_FILE" 2>&1; then
             db_scalar "$cnf" "INSERT INTO ${log_table}(sql_file_name) VALUES('${fn//\'/\'\'}');" \
                 || { err "Migration $fn aplicada, mas NAO registrada em ${log_table}."; rc=1; break; }
         else
@@ -1381,6 +1578,32 @@ phase_tools() {
 phase_smoke() {
     log "=== FASE smoke: validacao pos-upgrade ==="
     local fail=0
+    # 0 perfis sofia = SBC sem sinalizacao SIP (CONTEL: smoke SUCESSO com 0
+    # perfis). Compara com EXPECTED_SOFIA_PROFILES ou com a linha de base.
+    check_sofia_profiles() {
+        local atuais esperados p
+        atuais="$(sofia_profiles)"
+        if [ -z "$atuais" ]; then
+            err "sofia: nenhum perfil ativo"; fail=$((fail+1)); return
+        fi
+        log "sofia: perfis ativos: $(printf '%s\n' "$atuais" | paste -sd' ' -)"
+        if [ -n "$EXPECTED_SOFIA_PROFILES" ]; then
+            esperados="$(printf '%s\n' "$EXPECTED_SOFIA_PROFILES" | tr ',' ' ' | tr -s ' ' '\n' | sed '/^$/d')"
+        elif [ -s "$SOFIA_BASELINE_FILE" ]; then
+            esperados="$(cat "$SOFIA_BASELINE_FILE")"
+        else
+            warn "sofia: sem EXPECTED_SOFIA_PROFILES nem linha de base; so a contagem foi verificada."
+            return
+        fi
+        while IFS= read -r p; do
+            [ -n "$p" ] || continue
+            if printf '%s\n' "$atuais" | grep -qxF "$p"; then
+                log "sofia: perfil ${p}: ativo"
+            else
+                err "sofia: perfil ${p}: AUSENTE"; fail=$((fail+1))
+            fi
+        done <<<"$esperados"
+    }
     check_active() {
         if systemctl is-active --quiet "$1"; then log "servico $1: ativo";
         else err "servico $1: INATIVO"; fail=$((fail+1)); fi
@@ -1400,6 +1623,7 @@ phase_smoke() {
     if command -v fs_cli >/dev/null 2>&1; then
         run_sh "fs_cli -x 'version' 2>/dev/null | head -1 || true"
         run_sh "fs_cli -x 'sofia status' 2>/dev/null | head -20 || true"
+        check_sofia_profiles
         local m
         for entry in "${CUSTOM_MODULES[@]}"; do
             m="${entry%%|*}"
@@ -1543,6 +1767,7 @@ run_stage() {
            detect_os
            [ "$CURRENT_CODENAME" = "$TARGET_CODENAME" ] || die "estagio 3 requer ${TARGET_CODENAME}; SO atual: ${CURRENT_CODENAME}."
            local stage_rc=0
+           save_sofia_baseline
            for p in legacy php odbc modules finalize tools smoke; do
                run_phase "$p" || { warn "fase '$p' com falha; revise o log."; stage_rc=1; }
            done
